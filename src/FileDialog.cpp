@@ -1,9 +1,9 @@
 #include <windows.h>
 
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
-#include <atomic>
 #include <chrono>
 #include <future>
 #include <thread>
@@ -13,11 +13,11 @@
 
 namespace
 {
-    std::thread dialog_thread;
-    std::atomic<DWORD> dialog_thread_id = 0;
+    /* never destroyed: an open dialog would terminate the game if it exits without unloading us */
+    auto &dialog_thread = *new std::thread;
     std::future<std::filesystem::path> dialog_result;
 
-    std::filesystem::path show_json_dialog(HWND owner, const std::wstring &title)
+    std::filesystem::path show_dialog(HWND owner, const std::wstring &title, bool pick_folder)
     {
         Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
@@ -26,8 +26,15 @@ namespace
         constexpr COMDLG_FILTERSPEC filters[] = {{L"JSON files (*.json)", L"*.json"}};
         FILEOPENDIALOGOPTIONS options = 0;
         dialog->GetOptions(&options);
-        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR);
-        dialog->SetFileTypes(ARRAYSIZE(filters), filters);
+        options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
+        dialog->SetOptions(pick_folder ? options | FOS_PICKFOLDERS : options);
+        if (!pick_folder)
+        {
+            dialog->SetFileTypes(ARRAYSIZE(filters), filters);
+            Microsoft::WRL::ComPtr<IShellItem> downloads;
+            if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&downloads))))
+                dialog->SetFolder(downloads.Get());
+        }
         dialog->SetTitle(title.c_str());
 
         Microsoft::WRL::ComPtr<IShellItem> item;
@@ -43,9 +50,8 @@ namespace
         return path;
     }
 
-    std::filesystem::path pick_json_file(const std::wstring &title, const RECT &game_rect)
+    std::filesystem::path pick_path(const std::wstring &title, bool pick_folder, const RECT &game_rect)
     {
-        dialog_thread_id = GetCurrentThreadId();
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
             return {};
 
@@ -55,7 +61,7 @@ namespace
                                            game_rect.left, game_rect.top,
                                            game_rect.right - game_rect.left, game_rect.bottom - game_rect.top,
                                            nullptr, nullptr, nullptr, nullptr);
-        auto path = show_json_dialog(owner, title);
+        auto path = show_dialog(owner, title, pick_folder);
         if (owner != nullptr)
             DestroyWindow(owner);
 
@@ -73,7 +79,7 @@ namespace
 
 namespace FileDialog
 {
-    void OpenJson(const std::wstring &title)
+    static void open(const std::wstring &title, bool pick_folder)
     {
         if (IsOpen())
             return;
@@ -81,10 +87,20 @@ namespace FileDialog
         RECT game_rect = {};
         GetWindowRect(GetForegroundWindow(), &game_rect);
 
-        std::packaged_task<std::filesystem::path()> task([title, game_rect]()
-                                                         { return pick_json_file(title, game_rect); });
+        std::packaged_task<std::filesystem::path()> task([title, pick_folder, game_rect]()
+                                                         { return pick_path(title, pick_folder, game_rect); });
         dialog_result = task.get_future();
         dialog_thread = std::thread(std::move(task));
+    }
+
+    void OpenJson(const std::wstring &title)
+    {
+        open(title, false);
+    }
+
+    void OpenFolder(const std::wstring &title)
+    {
+        open(title, true);
     }
 
     bool IsOpen()
@@ -111,7 +127,7 @@ namespace FileDialog
             return;
 
         while (dialog_result.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
-            EnumThreadWindows(dialog_thread_id, close_visible_window, 0);
+            EnumThreadWindows(GetThreadId(dialog_thread.native_handle()), close_visible_window, 0);
 
         dialog_thread.join();
         dialog_result = {};

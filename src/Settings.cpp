@@ -14,8 +14,13 @@ const char *SCRIPTS_IN_BACKGROUND = "ScriptsInBackground";
 const char *SHOW_OUTDATED_ORDERS = "ShowOutdatedOrders";
 const char *HIDE_NOTIFICATIONS_IN_COMBAT = "HideNotificationsInCombat";
 const char *RAID_BOSSES_ONLY = "RaidBossesOnly";
+const char *SHOW_DUNGEONS = "ShowDungeons";
+const char *SHOW_WORLD_BOSSES = "ShowWorldBosses";
 const char *SHOW_COLLECTION_PRICE_SILVER = "ShowCollectionPriceSilver";
 const char *SHOW_COLLECTION_PRICE_COPPER = "ShowCollectionPriceCopper";
+const char *SQUAD_NOTES_SYNC_FOLDER = "SquadNotesSyncFolder";
+const char *SQUAD_NOTES_NAME = "SquadNotesName";
+const char *SQUAD_NOTES_ID = "SquadNotesId";
 const char *NOTIFIED_OUTDATED_ORDER_IDS = "NotifiedOutdatedOrderIds";
 const char *CUSTOM_ITEMS = "CustomItems";
 const char *WATCHLIST_PRICE_ALERTS = "WatchlistPriceAlerts";
@@ -76,12 +81,22 @@ namespace Settings
             Settings[HIDE_NOTIFICATIONS_IN_COMBAT].get_to<bool>(HideNotificationsInCombat);
         if (!Settings[RAID_BOSSES_ONLY].is_null())
             Settings[RAID_BOSSES_ONLY].get_to<bool>(RaidBossesOnly);
+        if (!Settings[SHOW_DUNGEONS].is_null())
+            Settings[SHOW_DUNGEONS].get_to<bool>(ShowDungeons);
+        if (!Settings[SHOW_WORLD_BOSSES].is_null())
+            Settings[SHOW_WORLD_BOSSES].get_to<bool>(ShowWorldBosses);
         if (!Settings[SHOW_COLLECTION_PRICE_SILVER].is_null())
             Settings[SHOW_COLLECTION_PRICE_SILVER].get_to<bool>(ShowCollectionPriceSilver);
         if (!Settings[SHOW_COLLECTION_PRICE_COPPER].is_null())
             Settings[SHOW_COLLECTION_PRICE_COPPER].get_to<bool>(ShowCollectionPriceCopper);
+        if (!Settings[SQUAD_NOTES_SYNC_FOLDER].is_null())
+            Settings[SQUAD_NOTES_SYNC_FOLDER].get_to<std::string>(SquadNotesSyncFolder);
+        if (!Settings[SQUAD_NOTES_NAME].is_null())
+            Settings[SQUAD_NOTES_NAME].get_to<std::string>(SquadNotesName);
+        if (!Settings[SQUAD_NOTES_ID].is_null())
+            Settings[SQUAD_NOTES_ID].get_to<std::string>(SquadNotesId);
         if (!Settings[NOTIFIED_OUTDATED_ORDER_IDS].is_null())
-            Settings[NOTIFIED_OUTDATED_ORDER_IDS].get_to<std::set<int>>(NotifiedOutdatedOrderIds);
+            Settings[NOTIFIED_OUTDATED_ORDER_IDS].get_to<std::set<long long>>(NotifiedOutdatedOrderIds);
         if (!Settings[CUSTOM_ITEMS].is_null())
             Settings[CUSTOM_ITEMS].get_to<std::vector<CustomItem>>(CustomItems);
         else if (!Settings[CUSTOM_ITEM_IDS_LEGACY].is_null())
@@ -128,8 +143,13 @@ namespace Settings
             Settings[SHOW_OUTDATED_ORDERS] = ShowOutdatedOrders;
             Settings[HIDE_NOTIFICATIONS_IN_COMBAT] = HideNotificationsInCombat;
             Settings[RAID_BOSSES_ONLY] = RaidBossesOnly;
+            Settings[SHOW_DUNGEONS] = ShowDungeons;
+            Settings[SHOW_WORLD_BOSSES] = ShowWorldBosses;
             Settings[SHOW_COLLECTION_PRICE_SILVER] = ShowCollectionPriceSilver;
             Settings[SHOW_COLLECTION_PRICE_COPPER] = ShowCollectionPriceCopper;
+            Settings[SQUAD_NOTES_SYNC_FOLDER] = SquadNotesSyncFolder;
+            Settings[SQUAD_NOTES_NAME] = SquadNotesName;
+            Settings[SQUAD_NOTES_ID] = SquadNotesId;
             Settings[NOTIFIED_OUTDATED_ORDER_IDS] = NotifiedOutdatedOrderIds;
             Settings[CUSTOM_ITEMS] = CustomItems;
             Settings[WATCHLIST_PRICE_ALERTS] = WatchlistPriceAlerts;
@@ -165,9 +185,14 @@ namespace Settings
     bool ShowOutdatedOrders = true;
     bool HideNotificationsInCombat = true;
     bool RaidBossesOnly = false;
+    bool ShowDungeons = true;
+    bool ShowWorldBosses = true;
     bool ShowCollectionPriceSilver = false;
     bool ShowCollectionPriceCopper = false;
-    std::set<int> NotifiedOutdatedOrderIds;
+    std::string SquadNotesSyncFolder;
+    std::string SquadNotesName;
+    std::string SquadNotesId;
+    std::set<long long> NotifiedOutdatedOrderIds;
     std::vector<CustomItem> CustomItems;
     std::vector<WatchlistPriceAlert> WatchlistPriceAlerts;
     std::set<std::string> FinishedCollections;

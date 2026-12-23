@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <future>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -27,6 +29,7 @@ struct MyOrderEntry
     int quantity;
     int my_price;
     int curr_price;
+    long long order_id = 0;
 };
 
 struct PriceTriplet
@@ -99,8 +102,29 @@ struct AccountNote
     std::string last_character;
     std::string last_seen; // local "YYYY-MM-DD HH:MM" of the most recent squad join
     int times_seen = 0;
+
+    bool operator==(const AccountNote &) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(AccountNote, note, last_character, last_seen, times_seen)
+
+/* What one person gives to others, as a file to merge or through the sync folder. */
+struct SharedNotes
+{
+    std::string id;        // random and stable per person, empty for a plain squad_notes.json
+    std::string name;      // account name or nickname
+    long long updated = 0; // unix time in seconds
+    std::map<std::string, AccountNote> notes;
+
+    bool operator==(const SharedNotes &) const = default;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SharedNotes, id, name, updated, notes)
+
+struct FriendNote
+{
+    std::string friend_name;
+    AccountNote entry;
+};
+using FriendNotes = std::map<std::string, std::vector<FriendNote>>; // account name -> what each friend shared about it
 
 struct SquadMember
 {
@@ -127,15 +151,17 @@ struct CharacterInfo
     std::string race;
     std::string profession;
     int level = 0;
-    long long age_seconds = 0;  // total time played, as reported by the API
-    std::string created;        // ISO 8601 creation timestamp
+    long long age_seconds = 0; // total time played, as reported by the API
+    std::string created;       // ISO 8601 creation timestamp
     int deaths = 0;
     int inventory_slots = 0;    // sum of the sizes of all equipped bags
     bool has_inventory = false; // false when the API key is missing the "inventories" scope
     std::vector<CharacterCrafting> crafting;
+    bool has_equipment = false;           // like has_inventory, also false for data saved before the tools were added
+    std::array<int, 3> gathering_tools{}; // item ids of the harvesting sickle, logging axe and mining pick, 0 if none
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(CharacterInfo, name, race, profession, level, age_seconds,
-                                                created, deaths, inventory_slots, has_inventory, crafting)
+                                                created, deaths, inventory_slots, has_inventory, crafting, has_equipment, gathering_tools)
 
 enum class DailyRaidBounty
 {
@@ -226,6 +252,7 @@ struct OutdatedOrderNotification
     std::string item_name;
     int my_price;
     int curr_price;
+    bool is_buy;
     std::chrono::steady_clock::time_point created_at;
 };
 
@@ -233,8 +260,10 @@ struct SquadNoteNotification
 {
     std::string account_name;
     std::string character_name;
+    int times_seen = 0;
     std::string note;
-    std::chrono::steady_clock::time_point created_at;
+    std::vector<FriendNote> friend_notes;
+    float shown_seconds = 0.0f;
 };
 
 struct PriceAlertNotification

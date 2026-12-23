@@ -5,14 +5,18 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -24,7 +28,10 @@
 #include "MemoryScanner.h"
 #include "Settings.h"
 #include "Shared.h"
+#include "SkillCastTracker.h"
+#include "httpclient/httpclient.h"
 #include "imgui.h"
+#include "nlohmann/json.hpp"
 
 namespace
 {
@@ -35,6 +42,7 @@ namespace
     constexpr auto SCAN_CHUNK_SIZE = 256 * 1024;
     constexpr auto MAX_SEARCH_RESULTS = 100000;
     constexpr auto REFINE_BATCH_SIZE = 512;
+    constexpr auto SKILL_NAME_BATCH_SIZE = 100;
 
     enum class ValueSearchMode
     {
@@ -83,6 +91,17 @@ namespace
         char bookmark_name[64] = {};
         std::string status;
     };
+
+    struct SkillCastState
+    {
+        SkillCastTracker tracker;
+        bool enabled = false;
+        std::map<std::uint32_t, std::string> skill_names;
+        std::vector<std::uint32_t> requested_skill_ids;
+        std::optional<std::future<std::string>> skill_names_future;
+    };
+
+    SkillCastState skill_casts;
 
     void render_help(const char *text)
     {
@@ -636,6 +655,171 @@ namespace
         ImGui::EndTable();
     }
 
+    std::string skill_slot_name(const std::uint32_t slot)
+    {
+        constexpr std::array names = {"Heal", "Utility 1", "Utility 2", "Utility 3", "Elite",
+                                      "Weapon 1", "Weapon 2", "Weapon 3", "Weapon 4", "Weapon 5"};
+        if (slot < names.size())
+            return names[slot];
+        return slot == SkillCastTracker::NO_SLOT ? "-" : "Slot " + std::to_string(slot);
+    }
+
+    const char *skill_cast_result_name(const SkillCastResult result)
+    {
+        switch (result)
+        {
+        case SkillCastResult::Completed:
+            return "Success (completed)";
+        case SkillCastResult::Fired:
+            return "Success (fired)";
+        case SkillCastResult::Cancelled:
+            return "Cancelled";
+        case SkillCastResult::Running:
+        default:
+            return "Casting";
+        }
+    }
+
+    ImVec4 skill_cast_result_color(const SkillCastResult result)
+    {
+        if (result == SkillCastResult::Running)
+            return ImVec4(1.0f, 0.85f, 0.4f, 1.0f);
+        return result == SkillCastResult::Cancelled ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f) : ImVec4(0.5f, 0.9f, 0.5f, 1.0f);
+    }
+
+    void update_skill_names(const std::vector<SkillCast> &casts)
+    {
+        if (skill_casts.skill_names_future.has_value())
+        {
+            if (skill_casts.skill_names_future->wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+
+            try
+            {
+                const auto skills = nlohmann::json::parse(skill_casts.skill_names_future->get());
+                const auto is_known = skills.is_array() || skills.value("text", std::string{}) == "all ids provided are invalid";
+                for (const auto skill_id : skill_casts.requested_skill_ids)
+                    skill_casts.skill_names[skill_id] = is_known ? "(not in the API)" : "(name could not be loaded)";
+                if (skills.is_array())
+                {
+                    for (const auto &skill : skills)
+                        skill_casts.skill_names[skill.value("id", 0u)] = skill.value("name", std::string{});
+                }
+            }
+            catch (const std::exception &)
+            {
+                for (const auto skill_id : skill_casts.requested_skill_ids)
+                    skill_casts.skill_names[skill_id] = "(name could not be loaded)";
+            }
+            skill_casts.skill_names_future.reset();
+        }
+
+        skill_casts.requested_skill_ids.clear();
+        std::wstring ids;
+        for (const auto &cast : casts)
+        {
+            if (skill_casts.skill_names.contains(cast.skill_id) || skill_casts.requested_skill_ids.size() >= SKILL_NAME_BATCH_SIZE ||
+                std::ranges::find(skill_casts.requested_skill_ids, cast.skill_id) != skill_casts.requested_skill_ids.end())
+                continue;
+
+            skill_casts.requested_skill_ids.push_back(cast.skill_id);
+            ids += (ids.empty() ? L"" : L",") + std::to_wstring(cast.skill_id);
+        }
+        if (!ids.empty())
+            skill_casts.skill_names_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/skills?lang=en&ids=" + ids);
+    }
+
+    std::string skill_name(const std::uint32_t skill_id)
+    {
+        const auto name = skill_casts.skill_names.find(skill_id);
+        return name != skill_casts.skill_names.end() ? name->second : "...";
+    }
+
+    std::string skill_cast_status(const SkillCast &cast)
+    {
+        std::ostringstream stream;
+        stream << "0x" << std::uppercase << std::hex << cast.status;
+        return stream.str();
+    }
+
+    void copy_skill_casts(const std::vector<SkillCast> &casts)
+    {
+        std::ostringstream stream;
+        stream << "Skill ID\tSkill\tSlot\tDuration\tResult\tStatus\n";
+        for (const auto &cast : casts)
+        {
+            stream << cast.skill_id << '\t' << skill_name(cast.skill_id) << '\t' << skill_slot_name(cast.slot) << '\t'
+                   << cast.duration.count() << " ms\t" << skill_cast_result_name(cast.result) << '\t' << skill_cast_status(cast) << '\n';
+        }
+        ImGui::SetClipboardText(stream.str().c_str());
+    }
+
+    void render_skill_casts()
+    {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+        if (!ImGui::CollapsingHeader("Skill Casts"))
+            return;
+
+        auto &tracker = skill_casts.tracker;
+        if (ImGui::Checkbox("Track my skill casts", &skill_casts.enabled) && !skill_casts.enabled)
+            tracker.Stop();
+        render_help("Only reads the memory of the game and changes nothing. A cast counts as successful when it was completed or when the skill had already fired. Skills without a cast time may not show up.");
+
+        const auto casts = tracker.Casts();
+        update_skill_names(casts);
+
+        ImGui::SameLine();
+        if (ImGui::Button("Copy list"))
+            copy_skill_casts(casts);
+        ImGui::SameLine();
+        if (ImGui::Button("Clear list"))
+        {
+            tracker.Clear();
+            skill_casts.skill_names.clear();
+        }
+
+        if (skill_casts.enabled && tracker.CurrentState() == SkillCastTracker::State::Searching)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.35f, 1.0f));
+            ImGui::TextWrapped("Game data not found. Enter a map first. If it stays like this, the game was updated and the offsets no longer match.");
+            ImGui::PopStyleColor();
+        }
+        else if (skill_casts.enabled && tracker.CurrentState() == SkillCastTracker::State::WaitingForCharacter)
+            ImGui::TextUnformatted("Waiting for your character...");
+
+        constexpr auto flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+        if (casts.empty() || !ImGui::BeginTable("SkillCasts", 6, flags, ImVec2(0.0f, 220.0f)))
+            return;
+
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Skill ID", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Skill", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Slot", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Duration", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Result", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
+
+        for (const auto &cast : casts)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", cast.skill_id);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(skill_name(cast.skill_id).c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(skill_slot_name(cast.slot).c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%lld ms", static_cast<long long>(cast.duration.count()));
+            ImGui::TableNextColumn();
+            ImGui::TextColored(skill_cast_result_color(cast.result), "%s", skill_cast_result_name(cast.result));
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(skill_cast_status(cast).c_str());
+        }
+
+        ImGui::EndTable();
+    }
+
     void render_bookmarks(MemoryReaderState &state)
     {
         ImGui::SetNextItemOpen(true, ImGuiCond_Once);
@@ -906,10 +1090,19 @@ namespace
     }
 }
 
+void Render::update_skill_casts()
+{
+    if (skill_casts.enabled)
+        skill_casts.tracker.Update();
+}
+
 void Render::memory_reader_child()
 {
     static MemoryReaderState state;
     static ValueSearchState search;
+
+    render_skill_casts();
+    ImGui::Spacing();
 
     const auto executable_base = MemoryScanner::ExecutableBaseAddress();
     ImGui::Text("Executable base: %s", format_address(executable_base).c_str());
@@ -983,6 +1176,10 @@ void Render::memory_reader_child()
 }
 
 #else
+
+void Render::update_skill_casts()
+{
+}
 
 void Render::memory_reader_child()
 {

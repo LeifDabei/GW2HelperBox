@@ -23,6 +23,7 @@
 #include "Settings.h"
 #include "Shared.h"
 #include "SquadNotes.h"
+#include "SquadNotesSync.h"
 #include "Version.h"
 
 namespace dx = DirectX;
@@ -230,6 +231,8 @@ void AddonLoad(AddonAPI *aApi)
     std::filesystem::create_directory(Globals::AddonPath);
     Settings::Load(Globals::SettingsPath);
     SquadNotes::Load(Globals::SquadNotesPath);
+    /* friend notes should be known before the first squad member is announced */
+    SquadNotesSync::Configure(Settings::SquadNotesSyncFolder, Settings::SquadNotesName, Settings::SquadNotesId);
     Settings::ShowWindow = false;
 
     // Initialize KeyboardCapture
@@ -255,6 +258,7 @@ void AddonUnload()
     Globals::APIDefs->DeregisterRender(AddonRender);
 
     FileDialog::Shutdown();
+    SquadNotesSync::Shutdown();
     RenderUI::shutdown_download_threads();
     render.data.shutdown();
     HTTPClient::Shutdown();

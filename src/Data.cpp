@@ -181,6 +181,7 @@ static std::vector<MyOrderEntry> _parse_transactions(const json &jarr)
             .quantity = item.value("quantity", 0),
             .my_price = item.value("price", 0),
             .curr_price = 0,
+            .order_id = item.value("id", 0LL),
         });
     }
 

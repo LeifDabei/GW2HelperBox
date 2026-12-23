@@ -1,8 +1,10 @@
 #ifndef SQUADNOTES_H
 #define SQUADNOTES_H
 
+#include <cstddef>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,17 +14,17 @@
    squad/party the player is currently in (built from the RTAPI group member events). */
 namespace SquadNotes
 {
-    struct MergeResult
+    struct MergedPerson
     {
-        int added = 0;
-        int updated = 0;
-        std::string error;
+        std::string name;
+        std::string updated; // local "YYYY-MM-DD"
+        std::size_t note_count = 0;
     };
 
     void Load(const std::filesystem::path &path);
     void Save(const std::filesystem::path &path);
 
-    /* Reconciles the tracked squad with RTAPI and flushes pending note changes. Call once per frame. */
+    /* Counts and announces new squad members and flushes pending note changes. Call once per frame. */
     void Tick(const std::filesystem::path &path);
 
     void MemberJoined(const SquadMember &member);
@@ -37,10 +39,28 @@ namespace SquadNotes
     bool AddAccount(const std::string &account_name);
     void RemoveAccount(const std::string &account_name);
 
-    /* Merges another player's notes file into ours and backs up the file at own_path first. */
-    MergeResult MergeFile(const std::filesystem::path &source, const std::filesystem::path &own_path);
+    /* Our saved notes, ready to be given to someone else. */
+    SharedNotes OwnNotes(const std::string &id, const std::string &name);
+    /* Brings our notes back from a file we shared, but only if squad_notes.json was damaged. */
+    void RestoreNotes(const SharedNotes &own);
+    bool WriteSharedNotes(const std::filesystem::path &path, const SharedNotes &shared);
+    /* Also reads a plain squad_notes.json, which has no id and no name. */
+    std::optional<SharedNotes> ReadSharedNotes(const std::filesystem::path &path);
+    std::string CreateId();
+    std::size_t CountTexts(const SharedNotes &shared);
 
-    /* Members with a saved note who joined since the last call. */
+    /* Notes merged from a file replace the previous ones of that person. Returns false if those are newer. */
+    bool AddMergedNotes(SharedNotes shared);
+    void RemoveMergedNotes(std::size_t index);
+    std::vector<MergedPerson> MergedPeople();
+
+    void SetSyncedNotes(std::vector<SharedNotes> shared_notes);
+    /* Turns the synced notes into merged ones, so they stay when the sync is turned off. */
+    void KeepSyncedNotes();
+    /* What the merged and synced people wrote, the newest version per person. */
+    FriendNotes AllFriendNotes();
+
+    /* Members with a note from us or a friend who joined since the last call. */
     std::vector<SquadNoteNotification> TakeNotedJoins();
 }
 

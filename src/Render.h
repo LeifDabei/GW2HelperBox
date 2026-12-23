@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -64,11 +65,19 @@ private:
     void delivery_child();
     void calculators_child();
     void settings_child();
+    void update_skill_casts();
     void memory_reader_child();
     void weekly_child();
     void characters_child();
+    void update_infinite_gathering_tools();
+    void render_infinite_gathering_tools();
     void squad_notes_child();
-    void apply_squad_notes_merge();
+    void render_squad_notes_sharing();
+    void render_squad_notes_sync();
+    void update_squad_notes_sync();
+    void show_own_squad_notes_file();
+    void apply_picked_squad_notes_path();
+    void merge_squad_notes(SharedNotes shared);
     void render_note_input(const std::string &account_name);
 
     int render_custom_item_table(const std::string &request_id, const std::string &display_name);
@@ -106,8 +115,11 @@ private:
 
     std::optional<std::future<std::string>> account_minis_future;
     std::optional<std::future<std::string>> minis_def_future;
+    static constexpr std::size_t MINI_PRICE_BATCH_SIZE = 200;
     std::vector<std::future<std::string>> mini_price_futures;
-    std::vector<MiniEntry> locked_minis; // cheapest first, minis without a price last
+    std::vector<MiniEntry> locked_minis;    // everything missing, only filled until the prices arrive
+    std::vector<MiniEntry> tradeable_minis; // missing, cheapest first, minis without a price last
+    std::vector<std::string> account_bound_minis;
     std::vector<std::string> unlocked_minis;
     bool minis_loaded = false;
     bool mini_prices_incomplete = false;
@@ -143,6 +155,9 @@ private:
     int completions_account_index = 0; // 0 = main account, 1..N = secondary keys
     std::string loaded_completions_account_key;
     std::string weekly_request_account_key;
+    std::string weekly_request_account_name;
+    std::vector<std::pair<std::string, std::string>> completions_refresh_queue; // name and API key
+    std::set<std::string> failed_completions_accounts;
     std::vector<RaidWing> raid_wings;
     std::vector<std::pair<std::string, std::vector<std::string>>> dungeon_defs; // dungeon id -> path ids
     std::vector<std::string> world_bosses;                                      // all world boss ids
@@ -159,12 +174,27 @@ private:
     std::string characters_error;
     int characters_account_index = 0; // 0 = main account, 1..N = secondary keys
     std::string loaded_characters_account_key;
+    std::string characters_request_account_key;
+    std::string characters_request_account_name;
+    std::vector<std::pair<std::string, std::string>> characters_refresh_queue; // name and API key
+    std::set<std::string> failed_characters_accounts;
+    std::optional<std::future<std::string>> gathering_tools_future;
+    std::set<int> requested_gathering_tools;
+    std::map<int, std::string> infinite_gathering_tools; // item id and name
+    bool gathering_tools_failed = false;
+    float characters_table_width = 0.0f; // to show all columns in full, measured in the previous frame
 
     static constexpr std::size_t NOTE_BUFFER_SIZE = 512;
     std::map<std::string, std::vector<char>> note_buffers; // account name -> editable note text
-    bool show_all_account_notes = false;
-    SquadNotes::MergeResult squad_notes_merge_result;
-    bool squad_notes_merged = false;
-    std::vector<SquadNoteNotification> squad_note_notifications;
-    std::vector<SquadNoteNotification> pending_squad_note_notifications;
+    bool show_all_account_notes = true;
+    int input_generation = 0; // part of the note field IDs, changes whenever their text is replaced
+    int unnamed_notes_generation = 0;
+    float squad_notes_controls_height = 0.0f; // between and below the tables, measured in the previous frame
+    std::string squad_notes_message;
+    bool squad_notes_message_is_error = false;
+    std::optional<SharedNotes> unnamed_notes; // picked file that does not say whose notes it has
+    char unnamed_notes_name[64] = {};
+    bool picking_sync_folder = false;                            // whether the open file dialog is for the sync folder or a merge
+    std::array<std::string, 3> applied_sync_config;              // folder, name and ID the sync is running with
+    std::vector<SquadNoteNotification> squad_note_notifications; // shown one after another
 };
