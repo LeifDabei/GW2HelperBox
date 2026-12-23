@@ -288,9 +288,9 @@ struct ItemIconState
 
 struct MiniEntry
 {
-    std::string name;
+    int id = 0;
     int item_id = 0;
-    int instant_buy = 0; // lowest sell listing (copper), 0 when nobody sells it
+    std::string name;
 };
 
 struct NeededRow
@@ -301,11 +301,9 @@ struct NeededRow
     bool has_price;
 };
 
-using CollectionDefinition = std::pair<const std::string, std::vector<std::pair<int, std::string>>>;
-
 struct LockedCollection
 {
-    const CollectionDefinition *collection;
+    std::string name;
     std::vector<NeededRow> rows;
     long long total_buy_order = 0;
     long long total_instant_buy = 0;

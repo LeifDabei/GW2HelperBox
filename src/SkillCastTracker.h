@@ -26,6 +26,8 @@ struct SkillCast
     SkillCastResult result = SkillCastResult::Running;
     std::chrono::steady_clock::time_point start;
     std::chrono::milliseconds duration{0};
+    std::chrono::milliseconds progress{0};
+    std::optional<std::chrono::milliseconds> effect_time;
 };
 
 class SkillCastTracker
@@ -51,10 +53,23 @@ public:
 private:
     using Address = MemoryScanner::Address;
 
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+
+    struct SkillTiming
+    {
+        std::chrono::milliseconds effect_time{0};
+        std::uint32_t step_count = 0;
+        bool ignores_speed = false;
+    };
+
     struct ActiveCast
     {
         Address order = 0;
         std::uint32_t sequence = 0;
+        std::uint32_t step = 0;
+        std::optional<SkillTiming> timing;
+        std::chrono::steady_clock::time_point last_update;
+        Milliseconds progress{0.0};
         SkillCast cast;
     };
 
@@ -62,7 +77,11 @@ private:
     [[nodiscard]] Address ReadCharacterContext(Address context_slot);
     [[nodiscard]] Address FindContextSlot();
     [[nodiscard]] Address FindCharacter();
-    void UpdateOrder(std::optional<ActiveCast> &active, Address order_slot);
+    [[nodiscard]] std::optional<SkillTiming> ReadTiming(Address skill, Address timeline, bool is_underwater) const;
+    [[nodiscard]] double ReadSpeed(Address character) const;
+    [[nodiscard]] static SkillCastResult Result(const ActiveCast &active);
+    static void Advance(ActiveCast &active, double speed);
+    void UpdateOrder(std::optional<ActiveCast> &active, Address order_slot, double speed);
     void Finish(std::optional<ActiveCast> &active);
 
     MemoryScanner m_scanner;

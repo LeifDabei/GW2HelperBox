@@ -41,6 +41,7 @@
 #include "nlohmann/json.hpp"
 
 #include "API.h"
+#include "BlockList.h"
 #include "CollectionSkinIDs.h"
 #include "Constants.h"
 #include "Data.h"
@@ -560,6 +561,54 @@ namespace
             value += " " + std::to_string(price.copper) + "c";
 
         return value;
+    }
+
+    std::string coins_str(const long long copper)
+    {
+        return collection_price_to_string(static_cast<int>(std::abs(copper)));
+    }
+
+    std::string signed_coins_str(const long long copper)
+    {
+        return (copper < 0 ? "-" : "+") + std::to_string(std::abs(copper) / 10000) + "g";
+    }
+
+    void add_needed_row(LockedCollection &collection, NeededRow row)
+    {
+        collection.total_buy_order += row.buy_order;
+        collection.total_instant_buy += row.instant_buy;
+        collection.has_any_price = collection.total_instant_buy > 0 || collection.total_buy_order > 0;
+        collection.rows.push_back(std::move(row));
+    }
+
+    /* the mini collections of the game, all other achievements with minis are quests or events */
+    constexpr auto MINI_COLLECTIONS_URL = L"https://api.guildwars2.com/v2/achievements?lang=en&ids=1707,1708,1709,3914,4065,4161,4340,4656,"
+                                          L"4811,6028,6571,8048,8437,8745,8836,9479";
+
+    std::map<int, std::string> parse_mini_collections(const std::string &response)
+    {
+        std::map<int, std::string> collection_names;
+        try
+        {
+            for (const auto &collection : json::parse(response))
+            {
+                auto name = collection.value("name", std::string{});
+                /* the font has no em dash */
+                if (const auto dash = name.find("\xE2\x80\x94"); dash != std::string::npos)
+                    name.replace(dash, 3, ": ");
+
+                for (const auto &bit : collection.value("bits", json::array()))
+                {
+                    if (bit.value("type", std::string{}) == "Minipet")
+                        collection_names[bit.value("id", 0)] = name;
+                }
+            }
+        }
+        catch (const std::exception &)
+        {
+            /* the minis are listed without their collections then */
+        }
+        return collection_names;
     }
 
     const auto FRIEND_NOTE_COLOR = ImVec4(0.6f, 0.85f, 0.7f, 1.0f);
@@ -1255,15 +1304,6 @@ void Render::weekly_child()
                std::all_of(wing.events.begin(), wing.events.end(), [&](const RaidEvent &event)
                            { return !raid_event_counts(event) || cleared_raid_events.count(event.id) > 0; });
     };
-
-    if (ImGui::Checkbox("Bosses only", &Settings::RaidBossesOnly))
-        Settings::Save(Globals::SettingsPath);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Show dungeons", &Settings::ShowDungeons))
-        Settings::Save(Globals::SettingsPath);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Show world bosses", &Settings::ShowWorldBosses))
-        Settings::Save(Globals::SettingsPath);
 
     if (completions_account_index >= static_cast<int>(accounts.size()))
         completions_account_index = 0;
@@ -2263,6 +2303,14 @@ void Render::render_squad_notes_sharing()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Create a file with your notes and show it in its folder, so you can send it to a friend.");
 
+#ifdef GW2HB_DEBUG
+    ImGui::SameLine();
+    if (ImGui::Button("Add Blocked Players"))
+        add_blocked_players();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Add the players on your block list in the game to your notes.\nPlayers who already have a note are not changed.");
+#endif
+
     ImGui::SameLine();
     ImGui::TextUnformatted("Your name");
     ImGui::SameLine();
@@ -2339,13 +2387,53 @@ void Render::show_own_squad_notes_file()
     ShellExecuteW(nullptr, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+void Render::add_blocked_players()
+{
+    const auto blocked_players = BlockList::Read();
+    squad_notes_message_is_error = !blocked_players.has_value();
+    if (!blocked_players.has_value())
+    {
+        squad_notes_message = "Block list not found. Enter a map first. If it stays like this, the game was updated.";
+        return;
+    }
+    if (blocked_players->empty())
+    {
+        squad_notes_message = "Your block list is empty";
+        return;
+    }
+
+    std::size_t added = 0;
+    std::size_t with_note = 0;
+    for (const auto &[account_name, nickname] : *blocked_players)
+    {
+        if (account_name.empty())
+            continue;
+        if (!SquadNotes::GetNote(account_name).empty())
+        {
+            ++with_note;
+            continue;
+        }
+
+        SquadNotes::SetNote(account_name, nickname.empty() ? "Blocked" : std::format("Blocked ({})", nickname));
+        note_buffers.erase(account_name);
+        ++added;
+    }
+    ++input_generation;
+
+    squad_notes_message = std::format("Added {} blocked player(s)", added);
+    if (with_note > 0)
+        squad_notes_message += std::format(", {} already had a note", with_note);
+    if (const auto without_name = blocked_players->size() - added - with_note; without_name > 0)
+        squad_notes_message += std::format(", {} without a known name", without_name);
+}
+
 void Render::merge_squad_notes(SharedNotes shared)
 {
     const auto name = shared.name;
     const auto note_count = SquadNotes::CountTexts(shared);
     squad_notes_message_is_error = !SquadNotes::AddMergedNotes(std::move(shared));
     squad_notes_message = squad_notes_message_is_error ? std::format("You already have newer notes from {}.", name)
-                                                       : std::format("Merged {} note(s) from {}.", note_count, name);
+                                                       : std::format("Merged {} player note(s) from {}", note_count, name);
 }
 
 void Render::apply_picked_squad_notes_path()
@@ -2622,9 +2710,10 @@ void Render::request_minis()
     const auto token = std::wstring(Settings::APIKey.begin(), Settings::APIKey.end());
     account_minis_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/account/minis?access_token=" + token);
     minis_def_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/minis?lang=en&ids=all");
+    mini_collections_future = HTTPClient::GetRequestAsync(MINI_COLLECTIONS_URL);
     mini_price_futures.clear();
     locked_minis.clear();
-    tradeable_minis.clear();
+    mini_collections.clear();
     account_bound_minis.clear();
     unlocked_minis.clear();
     minis_loaded = false;
@@ -2659,7 +2748,7 @@ void Render::store_minis()
                     if (owned.contains(mini.value("id", 0)))
                         unlocked_minis.push_back(std::move(name));
                     else
-                        locked_minis.push_back(MiniEntry{std::move(name), mini.value("item_id", 0)});
+                        locked_minis.push_back(MiniEntry{mini.value("id", 0), mini.value("item_id", 0), std::move(name)});
                 }
                 std::ranges::sort(unlocked_minis);
 
@@ -2692,12 +2781,16 @@ void Render::store_minis()
         return;
     }
 
-    if (!std::ranges::all_of(mini_price_futures, is_ready))
+    if (!mini_collections_future.has_value() || !is_ready(*mini_collections_future) || !std::ranges::all_of(mini_price_futures, is_ready))
         return;
 
+    const auto collection_names = parse_mini_collections(mini_collections_future->get());
+    mini_collections_future.reset();
+
+    std::map<std::string, LockedCollection> collections;
     for (size_t batch = 0; batch < mini_price_futures.size(); ++batch)
     {
-        std::map<int, int> prices;
+        std::map<int, std::pair<int, int>> prices;
         auto answered = false;
         try
         {
@@ -2705,7 +2798,7 @@ void Render::store_minis()
             if (response.is_array())
             {
                 for (const auto &entry : response)
-                    prices[entry.value("id", 0)] = entry.at("sells").value("unit_price", 0);
+                    prices[entry.value("id", 0)] = {entry.at("buys").value("unit_price", 0), entry.at("sells").value("unit_price", 0)};
                 answered = true;
             }
             else
@@ -2724,35 +2817,45 @@ void Render::store_minis()
         {
             auto &mini = locked_minis[i];
             const auto price = prices.find(mini.item_id);
-            if (price != prices.end())
-                mini.instant_buy = price->second;
-            else if (answered)
+            if (price == prices.end() && answered)
             {
                 account_bound_minis.push_back(std::move(mini.name));
                 continue;
             }
-            tradeable_minis.push_back(std::move(mini));
+
+            const auto collection_name = collection_names.find(mini.id);
+            const auto name = collection_name != collection_names.end() ? collection_name->second
+                              : collection_names.empty()                ? std::string{"All Minis"}
+                                                                        : std::string{"Other Minis"};
+            const auto [buy_order, instant_buy] = price != prices.end() ? price->second : std::pair{0, 0};
+            auto &collection = collections.try_emplace(name, LockedCollection{name}).first->second;
+            add_needed_row(collection, NeededRow{std::move(mini.name), buy_order, instant_buy, price != prices.end()});
         }
     }
     mini_price_futures.clear();
     locked_minis.clear();
 
+    for (auto &collection : collections | std::views::values)
+        mini_collections.push_back(std::move(collection));
     std::ranges::sort(account_bound_minis);
-    std::ranges::sort(tradeable_minis, [](const MiniEntry &lhs, const MiniEntry &rhs)
-                      {
-                          if ((lhs.instant_buy == 0) != (rhs.instant_buy == 0))
-                              return rhs.instant_buy == 0;
-                          if (lhs.instant_buy != rhs.instant_buy)
-                              return lhs.instant_buy < rhs.instant_buy;
-                          return lhs.name < rhs.name; });
     minis_loaded = true;
 }
 
 void Render::render_minis()
 {
+    size_t tradeable_count = 0;
+    long long total_buy_order = 0;
+    long long total_instant_buy = 0;
+    for (const auto &collection : mini_collections)
+    {
+        tradeable_count += collection.rows.size();
+        total_buy_order += collection.total_buy_order;
+        total_instant_buy += collection.total_instant_buy;
+    }
+
     const auto status = !minis_loaded          ? std::string{"loading"}
                         : !minis_error.empty() ? std::string{"error"}
-                                               : std::to_string(tradeable_minis.size() + account_bound_minis.size()) + " missing";
+                                               : std::to_string(tradeable_count + account_bound_minis.size()) + " missing";
     if (!render_section_header("Minis (" + status + ")###Minis", MINIS_SECTION_COLOR))
         return;
 
@@ -2771,52 +2874,27 @@ void Render::render_minis()
     if (mini_prices_incomplete)
         ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Some prices could not be loaded. Account bound minis may be listed as tradeable.");
 
-    const auto render_name = [](const std::string &name)
+    ImGui::Indent();
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "All tradeable minis  Order: %s | Insta: %s | Diff: %s",
+                       coins_str(total_buy_order).c_str(), coins_str(total_instant_buy).c_str(),
+                       signed_coins_str(total_instant_buy - total_buy_order).c_str());
+    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "Tradeable (%zu)", tradeable_count);
+    ImGui::Separator();
+
+    sort_collections(mini_collections);
+    for (const auto &collection : mini_collections)
+        render_locked_collection(collection, false);
+
+    const auto render_name_list = [&](const std::string &label, const char *id, const std::vector<std::string> &names)
     {
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(name.c_str());
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-        {
-            ImGui::SetClipboardText(name.c_str());
-            copied_name_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-            copied_name_popup_requested = true;
-        }
-    };
-
-    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
-    if (ImGui::TreeNodeEx("TradeableMinis", ImGuiTreeNodeFlags_DefaultOpen, "Tradeable (%zu)", tradeable_minis.size()))
-    {
-        if (ImGui::BeginTable("TradeableMinisTable", 2, flags, ImVec2(0.0f, 300.0f)))
-        {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Mini", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Price", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-            ImGui::TableHeadersRow();
-
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(tradeable_minis.size()));
-            while (clipper.Step())
-            {
-                for (auto index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
-                {
-                    const auto &mini = tradeable_minis[static_cast<size_t>(index)];
-                    render_name(mini.name);
-                    ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(mini.instant_buy > 0 ? collection_price_to_string(mini.instant_buy).c_str() : "-");
-                }
-            }
-
-            end_table_with_pinned_header();
-        }
-        ImGui::TreePop();
-    }
-
-    const auto render_name_list = [&](const char *id, const char *label, const std::vector<std::string> &names)
-    {
-        if (!ImGui::TreeNode(id, "%s (%zu)", label, names.size()))
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (!ImGui::CollapsingHeader((label + " (" + std::to_string(names.size()) + ")###" + id).c_str()))
             return;
 
+        constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+        ImGui::PushID(id);
         if (ImGui::BeginTable("NameTable", 1, flags, ImVec2(0.0f, 300.0f)))
         {
             ImGui::TableSetupScrollFreeze(0, 1);
@@ -2828,15 +2906,163 @@ void Render::render_minis()
             while (clipper.Step())
             {
                 for (auto index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
-                    render_name(names[static_cast<size_t>(index)]);
+                {
+                    const auto &name = names[static_cast<size_t>(index)];
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(name.c_str());
+                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    {
+                        ImGui::SetClipboardText(name.c_str());
+                        copied_name_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                        copied_name_popup_requested = true;
+                    }
+                }
             }
 
             end_table_with_pinned_header();
         }
-        ImGui::TreePop();
+        ImGui::PopID();
     };
-    render_name_list("AccountBoundMinis", "Account bound", account_bound_minis);
-    render_name_list("UnlockedMinis", "Unlocked", unlocked_minis);
+    render_name_list("Account Bound", "AccountBoundMinis", account_bound_minis);
+    render_name_list("Unlocked", "UnlockedMinis", unlocked_minis);
+    ImGui::Unindent();
+}
+
+void Render::sort_collections(std::vector<LockedCollection> &collections) const
+{
+    const auto sort_value = [this](const LockedCollection &entry) -> long long
+    {
+        switch (collection_sort)
+        {
+        case CollectionSort::BuyOrder:
+            return entry.total_buy_order;
+        case CollectionSort::ItemsNeeded:
+            return static_cast<long long>(entry.rows.size());
+        case CollectionSort::TotalDiff:
+            return entry.total_instant_buy - entry.total_buy_order;
+        case CollectionSort::InstantBuy:
+        default:
+            return entry.total_instant_buy;
+        }
+    };
+    std::stable_sort(collections.begin(), collections.end(),
+                     [&](const LockedCollection &lhs, const LockedCollection &rhs)
+                     {
+                         return collections_sort_ascending
+                                    ? sort_value(lhs) < sort_value(rhs)
+                                    : sort_value(lhs) > sort_value(rhs);
+                     });
+}
+
+void Render::render_locked_collection(const LockedCollection &entry, const bool can_skip)
+{
+    const auto diff_total = entry.total_instant_buy - entry.total_buy_order;
+    const auto header = entry.name + "  (" + std::to_string(entry.rows.size()) + ")  Order: " +
+                        coins_str(entry.total_buy_order) + " | Insta: " + coins_str(entry.total_instant_buy) +
+                        " | Diff: " + signed_coins_str(diff_total) + "###" + entry.name;
+    if (!ImGui::CollapsingHeader(header.c_str()))
+        return;
+
+    auto rows = entry.rows;
+    const auto sort_value = [this](const NeededRow &row) -> long long
+    {
+        switch (collection_sort)
+        {
+        case CollectionSort::BuyOrder:
+            return row.buy_order;
+        case CollectionSort::ItemsNeeded:
+            return row.has_price ? static_cast<long long>(row.name.size()) : 0;
+        case CollectionSort::TotalDiff:
+            return static_cast<long long>(row.instant_buy) - row.buy_order;
+        case CollectionSort::InstantBuy:
+        default:
+            return row.instant_buy;
+        }
+    };
+    const auto sort_row = [&](const NeededRow &lhs, const NeededRow &rhs)
+    {
+        const auto lhs_value = sort_value(lhs);
+        const auto rhs_value = sort_value(rhs);
+        if ((lhs_value == 0) != (rhs_value == 0))
+            return rhs_value == 0;
+        if (lhs_value == rhs_value)
+            return lhs.name < rhs.name;
+        return collections_sort_ascending ? lhs_value < rhs_value : lhs_value > rhs_value;
+    };
+    std::stable_sort(rows.begin(), rows.end(), sort_row);
+
+    ImGui::Spacing();
+    if (can_skip && ImGui::SmallButton(("Skip##" + entry.name).c_str()))
+    {
+        Settings::SkippedCollections.insert(entry.name);
+        Settings::Save(Globals::SettingsPath);
+    }
+
+    const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg;
+    if (ImGui::BeginTable(("NeededItems##" + entry.name).c_str(), 4, flags))
+    {
+        ImGui::TableSetupColumn("Item", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Buy Order", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("Instant Buy", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("Diff", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableHeadersRow();
+
+        for (const auto &row : rows)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(row.name.c_str());
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            {
+                ImGui::SetClipboardText(row.name.c_str());
+                copied_name_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                copied_name_popup_requested = true;
+            }
+
+            ImGui::TableNextColumn();
+            if (row.buy_order > 0)
+                ImGui::TextUnformatted(collection_price_to_string(row.buy_order).c_str());
+            else
+                ImGui::TextUnformatted("-");
+
+            ImGui::TableNextColumn();
+            if (row.instant_buy > 0)
+                ImGui::TextUnformatted(collection_price_to_string(row.instant_buy).c_str());
+            else
+                ImGui::TextUnformatted("-");
+
+            ImGui::TableNextColumn();
+            if (row.buy_order > 0 && row.instant_buy > 0)
+            {
+                const auto diff = static_cast<long long>(row.instant_buy) - row.buy_order;
+                ImGui::TextUnformatted(signed_coins_str(diff).c_str());
+            }
+            else
+                ImGui::TextUnformatted("-");
+        }
+
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Total");
+        ImGui::TableNextColumn();
+        {
+            const auto value = collection_price_to_string(static_cast<int>(entry.total_buy_order));
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
+        }
+        ImGui::TableNextColumn();
+        {
+            const auto value = collection_price_to_string(static_cast<int>(entry.total_instant_buy));
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
+        }
+        ImGui::TableNextColumn();
+        {
+            const auto diff = entry.total_instant_buy - entry.total_buy_order;
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", signed_coins_str(diff).c_str());
+        }
+
+        end_table_with_pinned_header();
+    }
 }
 
 void Render::collections_child()
@@ -3020,7 +3246,7 @@ void Render::collections_child()
     std::vector<LockedCollection> no_price;
     for (const auto *collection : not_done)
     {
-        LockedCollection entry{collection};
+        LockedCollection entry{collection->first};
         for (const auto &[skin_id, skin_name] : collection->second)
         {
             if (unlocked_skins.count(skin_id) > 0)
@@ -3036,171 +3262,15 @@ void Render::collections_child()
                     row.buy_order = price_it->second.first;
                     row.instant_buy = price_it->second.second;
                     row.has_price = true;
-                    entry.total_buy_order += row.buy_order;
-                    entry.total_instant_buy += row.instant_buy;
                 }
             }
-            entry.rows.push_back(std::move(row));
+            add_needed_row(entry, std::move(row));
         }
-        entry.has_any_price = entry.total_instant_buy > 0 || entry.total_buy_order > 0;
         (entry.has_any_price ? priced : no_price).push_back(std::move(entry));
     }
 
-    const auto sort_value = [this](const LockedCollection &entry) -> long long
-    {
-        switch (collection_sort)
-        {
-        case CollectionSort::BuyOrder:
-            return entry.total_buy_order;
-        case CollectionSort::ItemsNeeded:
-            return static_cast<long long>(entry.rows.size());
-        case CollectionSort::TotalDiff:
-            return entry.total_instant_buy - entry.total_buy_order;
-        case CollectionSort::InstantBuy:
-        default:
-            return entry.total_instant_buy;
-        }
-    };
-    const auto sort_collections = [&](auto &collections)
-    {
-        std::stable_sort(collections.begin(), collections.end(),
-                         [&](const LockedCollection &lhs, const LockedCollection &rhs)
-                         {
-                             return collections_sort_ascending
-                                        ? sort_value(lhs) < sort_value(rhs)
-                                        : sort_value(lhs) > sort_value(rhs);
-                         });
-    };
     sort_collections(priced);
     sort_collections(no_price);
-
-    const auto coins_str = [](long long copper)
-    {
-        const auto p = copper_to_price(static_cast<int>(std::abs(copper)));
-        std::string value = std::to_string(p.gold) + "g";
-
-        if (Settings::ShowCollectionPriceSilver)
-            value += " " + std::to_string(p.silver) + "s";
-        if (Settings::ShowCollectionPriceCopper)
-            value += " " + std::to_string(p.copper) + "c";
-
-        return value;
-    };
-    const auto signed_coins_str = [](long long copper)
-    {
-        const auto negative = copper < 0;
-        const auto gold = std::abs(copper) / 10000;
-        const auto sign = negative ? "-" : "+";
-        return sign + std::to_string(gold) + "g";
-    };
-
-    const auto render_locked_collection = [&](const LockedCollection &entry)
-    {
-        const auto *collection = entry.collection;
-        const auto diff_total = entry.total_instant_buy - entry.total_buy_order;
-        const auto header = collection->first + "  (" + std::to_string(entry.rows.size()) + ")  Order: " +
-                            coins_str(entry.total_buy_order) + " | Insta: " + coins_str(entry.total_instant_buy) +
-                            " | Diff: " + signed_coins_str(diff_total) + "##" + collection->first;
-        if (!ImGui::CollapsingHeader(header.c_str()))
-            return;
-
-        auto rows = entry.rows;
-        const auto sort_row = [&](const NeededRow &lhs, const NeededRow &rhs) -> bool
-        {
-            const auto lhs_value = !lhs.has_price ? 0LL :
-                collection_sort == CollectionSort::BuyOrder ? lhs.buy_order :
-                collection_sort == CollectionSort::ItemsNeeded ? static_cast<long long>(lhs.name.size()) :
-                collection_sort == CollectionSort::TotalDiff ? static_cast<long long>(lhs.instant_buy) - lhs.buy_order :
-                static_cast<long long>(lhs.instant_buy);
-            const auto rhs_value = !rhs.has_price ? 0LL :
-                collection_sort == CollectionSort::BuyOrder ? rhs.buy_order :
-                collection_sort == CollectionSort::ItemsNeeded ? static_cast<long long>(rhs.name.size()) :
-                collection_sort == CollectionSort::TotalDiff ? static_cast<long long>(rhs.instant_buy) - rhs.buy_order :
-                static_cast<long long>(rhs.instant_buy);
-
-            if (!lhs.has_price && !rhs.has_price)
-                return lhs.name < rhs.name;
-            if (!lhs.has_price)
-                return false;
-            if (!rhs.has_price)
-                return true;
-
-            return collections_sort_ascending ? lhs_value < rhs_value : lhs_value > rhs_value;
-        };
-        std::stable_sort(rows.begin(), rows.end(), sort_row);
-
-        ImGui::Spacing();
-        if (ImGui::SmallButton(("Skip##" + collection->first).c_str()))
-        {
-            Settings::SkippedCollections.insert(collection->first);
-            Settings::Save(Globals::SettingsPath);
-        }
-
-        const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg;
-        if (ImGui::BeginTable(("NeededItems##" + collection->first).c_str(), 4, flags))
-        {
-            ImGui::TableSetupColumn("Item", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Buy Order", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-            ImGui::TableSetupColumn("Instant Buy", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-            ImGui::TableSetupColumn("Diff", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-            ImGui::TableHeadersRow();
-
-            for (const auto &row : rows)
-            {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(row.name.c_str());
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-                {
-                    ImGui::SetClipboardText(row.name.c_str());
-                    copied_name_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                    copied_name_popup_requested = true;
-                }
-
-                ImGui::TableNextColumn();
-                if (row.has_price)
-                    ImGui::TextUnformatted(collection_price_to_string(row.buy_order).c_str());
-                else
-                    ImGui::TextUnformatted("-");
-
-                ImGui::TableNextColumn();
-                if (row.has_price)
-                    ImGui::TextUnformatted(collection_price_to_string(row.instant_buy).c_str());
-                else
-                    ImGui::TextUnformatted("-");
-
-                ImGui::TableNextColumn();
-                if (row.has_price)
-                {
-                    const auto diff = static_cast<long long>(row.instant_buy) - row.buy_order;
-                    ImGui::TextUnformatted(signed_coins_str(diff).c_str());
-                }
-                else
-                    ImGui::TextUnformatted("-");
-            }
-
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Total");
-            ImGui::TableNextColumn();
-            {
-                const auto value = collection_price_to_string(static_cast<int>(entry.total_buy_order));
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
-            }
-            ImGui::TableNextColumn();
-            {
-                const auto value = collection_price_to_string(static_cast<int>(entry.total_instant_buy));
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
-            }
-            ImGui::TableNextColumn();
-            {
-                const auto diff = entry.total_instant_buy - entry.total_buy_order;
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", signed_coins_str(diff).c_str());
-            }
-
-            end_table_with_pinned_header();
-        }
-    };
 
     long long grand_total_buy_order = 0;
     long long grand_total_instant_buy = 0;
@@ -3212,7 +3282,7 @@ void Render::collections_child()
         grand_total_diff += entry.total_instant_buy - entry.total_buy_order;
     }
 
-    ImGui::TextUnformatted("Sort weapons:");
+    ImGui::TextUnformatted("Sort:");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(130.0f);
     constexpr std::array sort_options = {
@@ -3259,14 +3329,14 @@ void Render::collections_child()
         ImGui::Separator();
 
         for (const auto &entry : priced)
-            render_locked_collection(entry);
+            render_locked_collection(entry, true);
 
         ImGui::Spacing();
         ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "Locked - No Price Data (%zu)", no_price.size());
         ImGui::Separator();
 
         for (const auto &entry : no_price)
-            render_locked_collection(entry);
+            render_locked_collection(entry, true);
 
         ImGui::Spacing();
         ImGui::Separator();
@@ -4186,6 +4256,15 @@ void Render::settings_child()
         Settings::Save(Globals::SettingsPath);
 
     if (ImGui::Checkbox("Show Copper in Collection Prices", &Settings::ShowCollectionPriceCopper))
+        Settings::Save(Globals::SettingsPath);
+
+    if (ImGui::Checkbox("Show Only Bosses of Raids in Completions", &Settings::RaidBossesOnly))
+        Settings::Save(Globals::SettingsPath);
+
+    if (ImGui::Checkbox("Show Dungeons in Completions", &Settings::ShowDungeons))
+        Settings::Save(Globals::SettingsPath);
+
+    if (ImGui::Checkbox("Show World Bosses in Completions", &Settings::ShowWorldBosses))
         Settings::Save(Globals::SettingsPath);
 
     ImGui::TextUnformatted("Ecto rate for salvaging");

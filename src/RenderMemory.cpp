@@ -745,11 +745,12 @@ namespace
     void copy_skill_casts(const std::vector<SkillCast> &casts)
     {
         std::ostringstream stream;
-        stream << "Skill ID\tSkill\tSlot\tDuration\tResult\tStatus\n";
+        stream << "Skill ID\tSkill\tSlot\tDuration\tResult\tStatus\tProgress\tTakes Effect After\n";
         for (const auto &cast : casts)
         {
             stream << cast.skill_id << '\t' << skill_name(cast.skill_id) << '\t' << skill_slot_name(cast.slot) << '\t'
-                   << cast.duration.count() << " ms\t" << skill_cast_result_name(cast.result) << '\t' << skill_cast_status(cast) << '\n';
+                   << cast.duration.count() << " ms\t" << skill_cast_result_name(cast.result) << '\t' << skill_cast_status(cast) << '\t'
+                   << cast.progress.count() << " ms\t" << (cast.effect_time.has_value() ? std::to_string(cast.effect_time->count()) + " ms" : "unknown") << '\n';
         }
         ImGui::SetClipboardText(stream.str().c_str());
     }
@@ -763,7 +764,7 @@ namespace
         auto &tracker = skill_casts.tracker;
         if (ImGui::Checkbox("Track my skill casts", &skill_casts.enabled) && !skill_casts.enabled)
             tracker.Stop();
-        render_help("Only reads the memory of the game and changes nothing. A cast counts as successful when it was completed or when the skill had already fired. Skills without a cast time may not show up.");
+        render_help("Only reads the memory of the game and changes nothing. A cast counts as successful when it was completed or when it was stopped after the skill had already taken effect. Quickness and slow are taken into account. Skills without a cast time may not show up.");
 
         const auto casts = tracker.Casts();
         update_skill_names(casts);
