@@ -21,7 +21,8 @@ All notable changes to this project will be documented in this file.
 - Added a "Refresh All Accounts" button to the Completions and Characters tabs.
 - Added a list of the characters with infinite gathering tools to the Characters tab.
 - Added a price difference column to the outdated buy and sell orders.
-- Added a list of your skill casts with the skill ID and whether the cast was successful to the Memory Reader tab, which is only part of debug builds.
+- Added a list of your skill casts with the skill ID and whether the cast was successful to the Memory Reader tab, which is only part of debug builds. A cast that is stopped after the skill has already taken effect counts as successful, with quickness and slow taken into account.
+- Added `scripts/compare_casts.py`, which compares the copied list of skill casts with an arcdps log.
 - Added options to hide the dungeons and world bosses in the Completions tab. Like the option to show only the bosses of raids, they are in the Settings tab.
 - Merged the Watchlist into the Prices tab and the Delivery Box into the Orders tab.
 - The table in the Squad Notes tab now uses the whole height of the window, and all saved accounts are listed without ticking a checkbox first.
