@@ -61,7 +61,9 @@ target_include_directories(third_party_libs PUBLIC
 add_library(first_party_libs STATIC
     "src/Shared.cpp"
     "src/MemoryScanner.cpp"
+    "src/GameContext.cpp"
     "src/SkillCastTracker.cpp"
+    "src/BlockList.cpp"
     "src/RenderMemory.cpp"
     "src/Settings.cpp"
     "src/SquadNotes.cpp"

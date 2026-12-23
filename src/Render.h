@@ -78,6 +78,7 @@ private:
     void render_squad_notes_sync();
     void update_squad_notes_sync();
     void show_own_squad_notes_file();
+    void add_blocked_players();
     void apply_picked_squad_notes_path();
     void merge_squad_notes(SharedNotes shared);
     void render_note_input(const std::string &account_name);

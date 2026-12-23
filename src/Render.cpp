@@ -41,6 +41,7 @@
 #include "nlohmann/json.hpp"
 
 #include "API.h"
+#include "BlockList.h"
 #include "CollectionSkinIDs.h"
 #include "Constants.h"
 #include "Data.h"
@@ -2302,6 +2303,14 @@ void Render::render_squad_notes_sharing()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Create a file with your notes and show it in its folder, so you can send it to a friend.");
 
+#ifdef GW2HB_DEBUG
+    ImGui::SameLine();
+    if (ImGui::Button("Add Blocked Players"))
+        add_blocked_players();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Add the players on your block list in the game to your notes.\nPlayers who already have a note are not changed.");
+#endif
+
     ImGui::SameLine();
     ImGui::TextUnformatted("Your name");
     ImGui::SameLine();
@@ -2376,6 +2385,46 @@ void Render::show_own_squad_notes_file()
     /* explorer only accepts backslashes here */
     const auto arguments = L"/select,\"" + path.make_preferred().wstring() + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void Render::add_blocked_players()
+{
+    const auto blocked_players = BlockList::Read();
+    squad_notes_message_is_error = !blocked_players.has_value();
+    if (!blocked_players.has_value())
+    {
+        squad_notes_message = "Block list not found. Enter a map first. If it stays like this, the game was updated.";
+        return;
+    }
+    if (blocked_players->empty())
+    {
+        squad_notes_message = "Your block list is empty";
+        return;
+    }
+
+    std::size_t added = 0;
+    std::size_t with_note = 0;
+    for (const auto &[account_name, nickname] : *blocked_players)
+    {
+        if (account_name.empty())
+            continue;
+        if (!SquadNotes::GetNote(account_name).empty())
+        {
+            ++with_note;
+            continue;
+        }
+
+        SquadNotes::SetNote(account_name, nickname.empty() ? "Blocked" : std::format("Blocked ({})", nickname));
+        note_buffers.erase(account_name);
+        ++added;
+    }
+    ++input_generation;
+
+    squad_notes_message = std::format("Added {} blocked player(s)", added);
+    if (with_note > 0)
+        squad_notes_message += std::format(", {} already had a note", with_note);
+    if (const auto without_name = blocked_players->size() - added - with_note; without_name > 0)
+        squad_notes_message += std::format(", {} without a known name", without_name);
 }
 
 void Render::merge_squad_notes(SharedNotes shared)

@@ -1,19 +1,15 @@
 #include "SkillCastTracker.h"
 
-#include <windows.h>
-
-#include <tlhelp32.h>
-
 #include <algorithm>
 #include <cstring>
+
+#include "GameContext.h"
 
 namespace
 {
     using Address = MemoryScanner::Address;
 
     /* offsets of the game client from 2026-12-17 */
-    constexpr Address TEB_TLS_ARRAY = 0x58;
-    constexpr Address TLS_CONTEXT = 0x10;
     constexpr Address CONTEXT_CHARACTER_CONTEXT = 0x98;
     constexpr Address CHARACTER_CONTEXT_CHARACTER = 0x98;
     constexpr Address TABLE_GET_CONTROLLED_CHARACTER = 0x68;
@@ -40,61 +36,6 @@ namespace
     constexpr std::array<std::uint8_t, 29> GET_CONTROLLED_CHARACTER = {
         0x48, 0x8b, 0x81, 0x98, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x0e, 0x8b, 0x88, 0x78,
         0x01, 0x00, 0x00, 0xc0, 0xe9, 0x04, 0xf6, 0xc1, 0x01, 0x75, 0x02, 0x33, 0xc0, 0xc3};
-
-    struct ThreadInformation
-    {
-        LONG exit_status;
-        void *teb;
-        void *process_id;
-        void *thread_id;
-        ULONG_PTR affinity_mask;
-        LONG priority;
-        LONG base_priority;
-    };
-    using QueryThread = LONG(NTAPI *)(HANDLE, int, void *, ULONG, ULONG *);
-
-    std::optional<std::uint32_t> executable_tls_index()
-    {
-        const auto base = MemoryScanner::ExecutableBaseAddress();
-        const auto *dos_header = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-        const auto *nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos_header->e_lfanew);
-        const auto &directory = nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
-        if (directory.VirtualAddress == 0 || directory.Size < sizeof(IMAGE_TLS_DIRECTORY))
-            return std::nullopt;
-
-        const auto *tls = reinterpret_cast<const IMAGE_TLS_DIRECTORY *>(base + directory.VirtualAddress);
-        return *reinterpret_cast<const std::uint32_t *>(tls->AddressOfIndex);
-    }
-
-    std::vector<Address> thread_environment_blocks()
-    {
-        std::vector<Address> blocks;
-        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
-        const auto query_thread = ntdll != nullptr ? reinterpret_cast<QueryThread>(GetProcAddress(ntdll, "NtQueryInformationThread")) : nullptr;
-        const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (query_thread == nullptr || snapshot == INVALID_HANDLE_VALUE)
-            return blocks;
-
-        THREADENTRY32 entry{};
-        entry.dwSize = sizeof(entry);
-        for (auto found = Thread32First(snapshot, &entry); found; found = Thread32Next(snapshot, &entry))
-        {
-            if (entry.th32OwnerProcessID != GetCurrentProcessId())
-                continue;
-
-            const auto thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
-            if (thread == nullptr)
-                continue;
-
-            ThreadInformation information{};
-            if (query_thread(thread, 0, &information, sizeof(information), nullptr) >= 0 && information.teb != nullptr)
-                blocks.push_back(reinterpret_cast<Address>(information.teb));
-            CloseHandle(thread);
-        }
-
-        CloseHandle(snapshot);
-        return blocks;
-    }
 
     template <typename Value>
     Value field(const MemoryScanner::ReadResult &result, const Address offset)
@@ -139,20 +80,11 @@ SkillCastTracker::Address SkillCastTracker::FindContextSlot()
         return 0;
     m_last_search = now;
 
-    const auto tls_index = executable_tls_index();
-    if (!tls_index.has_value())
-        return 0;
-
-    /* the game stores its context per thread, only the main thread has the characters */
-    for (const auto block : thread_environment_blocks())
+    /* only the main thread has the characters */
+    for (const auto slot : GameContext::Slots(m_scanner))
     {
-        const auto tls_array = m_scanner.ReadValue<Address>(block + TEB_TLS_ARRAY).value_or(0);
-        if (tls_array == 0)
-            continue;
-
-        const auto tls_data = m_scanner.ReadValue<Address>(tls_array + *tls_index * sizeof(Address)).value_or(0);
-        if (tls_data != 0 && ReadCharacterContext(tls_data + TLS_CONTEXT) != 0)
-            return tls_data + TLS_CONTEXT;
+        if (ReadCharacterContext(slot) != 0)
+            return slot;
     }
 
     return 0;
