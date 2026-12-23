@@ -62,6 +62,8 @@ private:
     void request_minis();
     void store_minis();
     void render_minis();
+    void sort_collections(std::vector<LockedCollection> &collections) const;
+    void render_locked_collection(const LockedCollection &entry, bool can_skip);
     void delivery_child();
     void calculators_child();
     void settings_child();
@@ -117,8 +119,9 @@ private:
     std::optional<std::future<std::string>> minis_def_future;
     static constexpr std::size_t MINI_PRICE_BATCH_SIZE = 200;
     std::vector<std::future<std::string>> mini_price_futures;
-    std::vector<MiniEntry> locked_minis;    // everything missing, only filled until the prices arrive
-    std::vector<MiniEntry> tradeable_minis; // missing, cheapest first, minis without a price last
+    std::optional<std::future<std::string>> mini_collections_future;
+    std::vector<MiniEntry> locked_minis;            // everything missing, only filled until the prices arrive
+    std::vector<LockedCollection> mini_collections; // the missing minis that can be traded
     std::vector<std::string> account_bound_minis;
     std::vector<std::string> unlocked_minis;
     bool minis_loaded = false;
