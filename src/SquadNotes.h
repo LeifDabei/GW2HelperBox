@@ -12,6 +12,13 @@
    squad/party the player is currently in (built from the RTAPI group member events). */
 namespace SquadNotes
 {
+    struct MergeResult
+    {
+        int added = 0;
+        int updated = 0;
+        std::string error;
+    };
+
     void Load(const std::filesystem::path &path);
     void Save(const std::filesystem::path &path);
 
@@ -29,6 +36,12 @@ namespace SquadNotes
     void SetNote(const std::string &account_name, const std::string &note);
     bool AddAccount(const std::string &account_name);
     void RemoveAccount(const std::string &account_name);
+
+    /* Merges another player's notes file into ours and backs up the file at own_path first. */
+    MergeResult MergeFile(const std::filesystem::path &source, const std::filesystem::path &own_path);
+
+    /* Members with a saved note who joined since the last call. */
+    std::vector<SquadNoteNotification> TakeNotedJoins();
 }
 
 #endif

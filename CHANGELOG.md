@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.
 3. Start the game and load the Addon. This will trigger the download of the updated. exe files
 4. Restart the game
 
+## 1.4.0
+
+- Added a list of the minis missing from your account to the Collections tab, with name and instant-buy price, cheapest first.
+- Added a "Merge" button to the Squad Notes tab to add the notes from another player's squad_notes.json to yours.
+- Added a popup in the top left corner when someone with a saved note joins your squad or party.
+
 ## 1.3.0
 
 - Added a price-difference column to the collections tables showing the spread between buy order and instant buy values.

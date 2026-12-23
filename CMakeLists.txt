@@ -64,6 +64,7 @@ add_library(first_party_libs STATIC
     "src/RenderMemory.cpp"
     "src/Settings.cpp"
     "src/SquadNotes.cpp"
+    "src/FileDialog.cpp"
     "src/Render.cpp"
     "src/RenderUI.cpp"
     "src/Data.cpp"

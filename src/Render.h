@@ -13,6 +13,7 @@
 
 #include "Data.h"
 #include "Settings.h"
+#include "SquadNotes.h"
 #include "Types.h"
 
 class Render
@@ -57,6 +58,9 @@ private:
     void render_tables_for_commands(const std::set<std::string> &commands, uint32_t &idx);
     void my_orders_child();
     void collections_child();
+    void request_minis();
+    void store_minis();
+    void render_minis();
     void delivery_child();
     void calculators_child();
     void settings_child();
@@ -64,13 +68,15 @@ private:
     void weekly_child();
     void characters_child();
     void squad_notes_child();
+    void apply_squad_notes_merge();
     void render_note_input(const std::string &account_name);
 
     int render_custom_item_table(const std::string &request_id, const std::string &display_name);
     void watchlist_child();
 
     void update_outdated_order_notifications();
-    void render_outdated_order_notifications();
+    float render_squad_note_notifications();
+    void render_outdated_order_notifications(float offset_y);
     void update_watchlist_price_alerts();
     void render_watchlist_price_alert_notifications();
     Texture *get_item_icon_texture(int item_id);
@@ -97,6 +103,15 @@ private:
     bool collection_prices_loaded = false;
     CollectionSort collection_sort = CollectionSort::InstantBuy;
     bool collections_sort_ascending = true;
+
+    std::optional<std::future<std::string>> account_minis_future;
+    std::optional<std::future<std::string>> minis_def_future;
+    std::vector<std::future<std::string>> mini_price_futures;
+    std::vector<MiniEntry> locked_minis; // cheapest first, minis without a price last
+    std::vector<std::string> unlocked_minis;
+    bool minis_loaded = false;
+    bool mini_prices_incomplete = false;
+    std::string minis_error;
 
     PriceFilter price_filter = PriceFilter::All; // active filter for the Prices tab tables
 
@@ -145,7 +160,11 @@ private:
     int characters_account_index = 0; // 0 = main account, 1..N = secondary keys
     std::string loaded_characters_account_key;
 
-    static constexpr int NOTE_BUFFER_SIZE = 512;
+    static constexpr std::size_t NOTE_BUFFER_SIZE = 512;
     std::map<std::string, std::vector<char>> note_buffers; // account name -> editable note text
     bool show_all_account_notes = false;
+    SquadNotes::MergeResult squad_notes_merge_result;
+    bool squad_notes_merged = false;
+    std::vector<SquadNoteNotification> squad_note_notifications;
+    std::vector<SquadNoteNotification> pending_squad_note_notifications;
 };

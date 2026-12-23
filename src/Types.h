@@ -229,6 +229,14 @@ struct OutdatedOrderNotification
     std::chrono::steady_clock::time_point created_at;
 };
 
+struct SquadNoteNotification
+{
+    std::string account_name;
+    std::string character_name;
+    std::string note;
+    std::chrono::steady_clock::time_point created_at;
+};
+
 struct PriceAlertNotification
 {
     int item_id;
@@ -247,6 +255,13 @@ struct ItemIconState
     bool texture_load_requested = false;
     std::optional<std::future<std::string>> icon_info_future;
     std::optional<std::future<std::string>> image_future;
+};
+
+struct MiniEntry
+{
+    std::string name;
+    int item_id = 0;
+    int instant_buy = 0; // lowest sell listing (copper), 0 when nobody sells it
 };
 
 struct NeededRow

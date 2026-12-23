@@ -4,6 +4,8 @@
 #include <ctime>
 #include <fstream>
 #include <mutex>
+#include <ranges>
+#include <string_view>
 #include <utility>
 
 #include "SquadNotes.h"
@@ -14,9 +16,10 @@ namespace
     std::mutex mutex;
     std::map<std::string, AccountNote> notes;
     std::map<std::string, SquadMember> squad;
+    std::vector<SquadNoteNotification> noted_joins;
     bool notes_dirty = false;
 
-    std::string now_timestamp()
+    std::string now_timestamp(const char *format = "%Y-%m-%d %H:%M")
     {
         const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         std::tm local{};
@@ -24,8 +27,49 @@ namespace
             return {};
 
         char buffer[20] = {};
-        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &local);
+        std::strftime(buffer, sizeof(buffer), format, &local);
         return buffer;
+    }
+
+    bool is_space(const unsigned char character)
+    {
+        return std::isspace(character) != 0;
+    }
+
+    bool has_text(const std::string &note)
+    {
+        return !std::ranges::all_of(note, is_space);
+    }
+
+    /* Keeps every distinct part once, so merging the same file again changes nothing.
+       Same rules as scripts/merge_squad_notes.ps1. */
+    std::string merge_note_texts(const std::string &mine, const std::string &theirs)
+    {
+        constexpr std::string_view separator = " | ";
+
+        std::vector<std::string> parts;
+        for (const auto &note : {mine, theirs})
+        {
+            for (const auto range : std::views::split(note, separator))
+            {
+                auto part = std::string(range.begin(), range.end());
+                part.erase(part.begin(), std::ranges::find_if_not(part, is_space));
+                while (!part.empty() && is_space(part.back()))
+                    part.pop_back();
+
+                if (!part.empty() && std::ranges::find(parts, part) == parts.end())
+                    parts.push_back(std::move(part));
+            }
+        }
+
+        std::string merged;
+        for (const auto &part : parts)
+        {
+            if (!merged.empty())
+                merged += separator;
+            merged += part;
+        }
+        return merged;
     }
 
     /* caller must hold the mutex */
@@ -79,9 +123,7 @@ namespace SquadNotes
             std::map<std::string, AccountNote> commented_notes;
             for (const auto &[account_name, account_note] : notes)
             {
-                const auto has_comment = std::any_of(account_note.note.begin(), account_note.note.end(), [](const unsigned char character)
-                                                     { return !std::isspace(character); });
-                if (has_comment)
+                if (has_text(account_note.note))
                     commented_notes.emplace(account_name, account_note);
             }
 
@@ -130,8 +172,16 @@ namespace SquadNotes
         squad[member.account_name] = member;
         if (is_new_to_squad)
         {
-            notes[member.account_name].times_seen += 1;
+            auto &entry = notes[member.account_name];
+            entry.times_seen += 1;
             notes_dirty = true;
+            if (!member.is_self && has_text(entry.note))
+                noted_joins.push_back(SquadNoteNotification{
+                    .account_name = member.account_name,
+                    .character_name = member.character_name,
+                    .note = entry.note,
+                    .created_at = {},
+                });
         }
         touch(member);
     }
@@ -222,5 +272,81 @@ namespace SquadNotes
         std::lock_guard<std::mutex> lock(mutex);
         if (notes.erase(account_name) > 0)
             notes_dirty = true;
+    }
+
+    MergeResult MergeFile(const std::filesystem::path &source, const std::filesystem::path &own_path)
+    {
+        MergeResult result;
+        std::map<std::string, AccountNote> incoming;
+        try
+        {
+            std::ifstream file(source);
+            const auto parsed = json::parse(file);
+            if (parsed.is_object())
+            {
+                for (const auto &[account_name, entry] : parsed.items())
+                {
+                    if (account_name.empty() || !entry.is_object())
+                        continue;
+
+                    auto account_note = entry.get<AccountNote>();
+                    if (has_text(account_note.note))
+                        incoming.emplace(account_name, std::move(account_note));
+                }
+            }
+        }
+        catch (const std::exception &)
+        {
+            result.error = "That file is not a valid squad notes file.";
+            return result;
+        }
+
+        if (incoming.empty())
+        {
+            result.error = "No squad notes found in that file.";
+            return result;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex);
+        auto merged = notes;
+        for (const auto &[account_name, theirs] : incoming)
+        {
+            auto &mine = merged[account_name];
+            auto note = merge_note_texts(mine.note, theirs.note);
+            if (!has_text(mine.note))
+                ++result.added;
+            else if (note != mine.note)
+                ++result.updated;
+            mine.note = std::move(note);
+
+            const auto theirs_is_newer = theirs.last_seen > mine.last_seen;
+            if (theirs_is_newer)
+                mine.last_seen = theirs.last_seen;
+            if (mine.last_character.empty() || (theirs_is_newer && !theirs.last_character.empty()))
+                mine.last_character = theirs.last_character;
+            mine.times_seen = (std::max)(mine.times_seen, theirs.times_seen);
+        }
+
+        if (result.added + result.updated == 0)
+            return result;
+
+        std::error_code error;
+        if (std::filesystem::exists(own_path, error))
+        {
+            const auto backup_path = own_path.parent_path() / ("squad_notes.backup-" + now_timestamp("%Y%m%d-%H%M%S") + ".json");
+            std::filesystem::copy_file(own_path, backup_path, std::filesystem::copy_options::overwrite_existing, error);
+        }
+        if (error)
+            return MergeResult{.error = "Your notes could not be backed up, so nothing was merged."};
+
+        notes = std::move(merged);
+        notes_dirty = true;
+        return result;
+    }
+
+    std::vector<SquadNoteNotification> TakeNotedJoins()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::exchange(noted_joins, {});
     }
 }

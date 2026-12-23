@@ -14,6 +14,7 @@
 #include "nexus/Nexus.h"
 #include "rtapi/RTAPI.hpp"
 
+#include "FileDialog.h"
 #include "GW2HB_Hover_data.h"
 #include "GW2HB_Normal_data.h"
 #include "KeyboardCapture.h"
@@ -253,6 +254,7 @@ void AddonUnload()
     Globals::APIDefs->DeregisterRender(AddonOptions);
     Globals::APIDefs->DeregisterRender(AddonRender);
 
+    FileDialog::Shutdown();
     RenderUI::shutdown_download_threads();
     render.data.shutdown();
     HTTPClient::Shutdown();
