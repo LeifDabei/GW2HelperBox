@@ -42,9 +42,14 @@ namespace Settings
     extern bool ShowOutdatedOrders;
     extern bool HideNotificationsInCombat;
     extern bool RaidBossesOnly;
+    extern bool ShowDungeons;
+    extern bool ShowWorldBosses;
     extern bool ShowCollectionPriceSilver;
     extern bool ShowCollectionPriceCopper;
-    extern std::set<int> NotifiedOutdatedOrderIds;
+    extern std::string SquadNotesSyncFolder;
+    extern std::string SquadNotesName;
+    extern std::string SquadNotesId;
+    extern std::set<long long> NotifiedOutdatedOrderIds;
     extern std::vector<CustomItem> CustomItems;
     extern std::vector<WatchlistPriceAlert> WatchlistPriceAlerts;
     extern std::set<std::string> FinishedCollections;

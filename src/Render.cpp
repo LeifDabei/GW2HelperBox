@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -28,23 +29,29 @@
 #include <mutex>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "httpclient/httpclient.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "nlohmann/json.hpp"
 
 #include "API.h"
 #include "CollectionSkinIDs.h"
 #include "Constants.h"
 #include "Data.h"
+#include "FileDialog.h"
 #include "ItemIDs.h"
 #include "Render.h"
 #include "RenderUI.h"
 #include "Settings.h"
 #include "Shared.h"
 #include "SquadNotes.h"
+#include "SquadNotesSync.h"
 #include "Types.h"
 
 using json = nlohmann::json;
@@ -542,6 +549,169 @@ namespace
         return price;
     }
 
+    std::string collection_price_to_string(int copper)
+    {
+        const auto price = copper_to_price(copper);
+        auto value = std::to_string(price.gold) + "g";
+
+        if (Settings::ShowCollectionPriceSilver)
+            value += " " + std::to_string(price.silver) + "s";
+        if (Settings::ShowCollectionPriceCopper)
+            value += " " + std::to_string(price.copper) + "c";
+
+        return value;
+    }
+
+    const auto FRIEND_NOTE_COLOR = ImVec4(0.6f, 0.85f, 0.7f, 1.0f);
+    const auto WEAPONS_SECTION_COLOR = ImVec4(0.55f, 0.36f, 0.10f, 1.0f);
+    const auto MINIS_SECTION_COLOR = ImVec4(0.12f, 0.42f, 0.42f, 1.0f);
+
+    void render_friend_notes(const std::vector<FriendNote> &friend_notes)
+    {
+        for (const auto &[friend_name, entry] : friend_notes)
+        {
+            auto heading = std::format("{} (seen {}x", friend_name, entry.times_seen);
+            if (!entry.last_seen.empty())
+                heading += ", last " + entry.last_seen;
+            ImGui::Spacing();
+            ImGui::TextColored(FRIEND_NOTE_COLOR, "%s)", heading.c_str());
+            if (!entry.note.empty())
+                ImGui::TextUnformatted(entry.note.c_str());
+        }
+    }
+
+    bool render_section_header(const std::string &label, const ImVec4 &color, const ImGuiTreeNodeFlags flags = 0)
+    {
+        const auto hovered_color = ImVec4(color.x + 0.08f, color.y + 0.08f, color.z + 0.08f, color.w);
+        ImGui::PushStyleColor(ImGuiCol_Header, color);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, hovered_color);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, hovered_color);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 6.0f));
+        const auto open = ImGui::CollapsingHeader(label.c_str(), flags);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(3);
+        return open;
+    }
+
+    void render_friend_name(const FriendNote &friend_note)
+    {
+        ImGui::TextColored(FRIEND_NOTE_COLOR, "%s", friend_note.friend_name.c_str());
+        if (ImGui::IsItemHovered() && !friend_note.entry.last_seen.empty())
+            ImGui::SetTooltip("Last seen: %s\nLast character: %s", friend_note.entry.last_seen.c_str(), friend_note.entry.last_character.c_str());
+    }
+
+    /* The rows of all people who know the same account share one background. */
+    void next_note_row(const int account_index)
+    {
+        ImGui::TableNextRow();
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(account_index % 2 == 0 ? ImGuiCol_TableRowBg : ImGuiCol_TableRowBgAlt));
+    }
+
+    using AccountKeys = std::vector<std::pair<std::string, std::string>>; // name and API key
+
+    /* The buttons to refresh the selected account or all of them. The accounts are requested one after another. */
+    void queue_account_refresh(const AccountKeys &accounts, const int selected_index, const bool requested,
+                               AccountKeys &queue, std::set<std::string> &failed_accounts)
+    {
+        const auto refresh = ImGui::Button("Refresh");
+        auto refresh_all = false;
+        if (accounts.size() > 1)
+        {
+            ImGui::SameLine();
+            refresh_all = ImGui::Button("Refresh All Accounts");
+        }
+        if ((!refresh && !refresh_all) || requested || !queue.empty())
+            return;
+
+        failed_accounts.clear();
+        queue = refresh_all ? accounts : AccountKeys{accounts[selected_index]};
+        std::erase_if(queue, [](const auto &account)
+                      { return account.second.empty(); });
+    }
+
+    void render_refresh_progress(const AccountKeys &queue)
+    {
+        if (queue.empty())
+            ImGui::TextUnformatted("Loading...");
+        else
+            ImGui::Text("Loading... (%zu more accounts)", queue.size());
+    }
+
+    void render_failed_accounts(const std::set<std::string> &failed_accounts)
+    {
+        if (failed_accounts.empty())
+            return;
+
+        std::string names;
+        for (const auto &name : failed_accounts)
+            names += (names.empty() ? "" : ", ") + name;
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Could not be fully refreshed: %s", names.c_str());
+    }
+
+    /* The API does not mark infinite tools, but they are the only rare ones without a level requirement, except for the
+       Black Lion tools with limited charges. */
+    bool is_infinite_gathering_tool(const json &item)
+    {
+        constexpr std::array BLACK_LION_TOOLS = {20324, 20325, 20326};
+        return item.value("type", std::string{}) == "Gathering" && item.value("rarity", std::string{}) == "Rare" &&
+               item.value("level", 0) == 0 &&
+               std::ranges::find(BLACK_LION_TOOLS, item.value("id", 0)) == BLACK_LION_TOOLS.end();
+    }
+
+    /* Ends the table and keeps its column names visible while the window around it scrolls past them. */
+    void end_table_with_pinned_header()
+    {
+        const auto *table = ImGui::GetCurrentContext()->CurrentTable;
+        ImGui::EndTable();
+
+        const auto &visible = ImGui::GetCurrentWindow()->InnerClipRect;
+        const auto padding = ImGui::GetStyle().CellPadding.y;
+        const auto bottom = visible.Min.y + ImGui::GetTextLineHeight() + padding * 2.0f;
+        if (table->OuterRect.Min.y >= visible.Min.y || table->OuterRect.Max.y <= bottom)
+            return;
+
+        const auto header_min = ImVec2(table->OuterRect.Min.x, visible.Min.y);
+        const auto header_max = ImVec2(table->OuterRect.Max.x, bottom);
+        auto background = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+        background.w = 1.0f;
+        auto *draw_list = table->InnerWindow->DrawList;
+        draw_list->PushClipRect(header_min, header_max);
+        draw_list->AddRectFilled(header_min, header_max, ImGui::GetColorU32(background));
+        draw_list->AddRectFilled(header_min, header_max, ImGui::GetColorU32(ImGuiCol_TableHeaderBg));
+        for (auto column = 0; column < table->ColumnsCount; ++column)
+            draw_list->AddText(ImVec2(table->Columns[column].WorkMinX, visible.Min.y + padding), ImGui::GetColorU32(ImGuiCol_Text),
+                               ImGui::TableGetColumnName(table, column));
+        draw_list->PopClipRect();
+    }
+
+    std::string own_account_name()
+    {
+        const auto *rtapi = Globals::RTAPIData;
+        if (rtapi == nullptr || rtapi->GameBuild == 0)
+            return {};
+
+        return std::string(rtapi->AccountName, strnlen_s(rtapi->AccountName, sizeof(rtapi->AccountName)));
+    }
+
+    std::string own_squad_notes_name()
+    {
+        return Settings::SquadNotesName.empty() ? own_account_name() : Settings::SquadNotesName;
+    }
+
+    void ensure_squad_notes_id()
+    {
+        if (!Settings::SquadNotesId.empty())
+            return;
+
+        Settings::SquadNotesId = SquadNotes::CreateId();
+        Settings::Save(Globals::SettingsPath);
+    }
+
+    bool is_ready(const std::future<std::string> &future)
+    {
+        return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+
     std::optional<int> get_api_int_value(const OrderedIntValues &values, const std::string &key)
     {
         const auto value = std::find_if(values.begin(), values.end(), [&](const auto &entry)
@@ -584,16 +754,18 @@ namespace
         return changed;
     }
 
-    void render_my_orders_table(const char *table_id, const std::vector<MyOrderEntry> &orders)
+    void render_my_orders_table(const char *table_id, const std::vector<MyOrderEntry> &orders, const bool show_difference)
     {
         const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg;
-        if (!ImGui::BeginTable(table_id, 4, flags))
+        if (!ImGui::BeginTable(table_id, show_difference ? 5 : 4, flags))
             return;
 
         ImGui::TableSetupColumn("Item", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Qty", ImGuiTableColumnFlags_WidthFixed, 50.0f);
         ImGui::TableSetupColumn("My Price", ImGuiTableColumnFlags_WidthFixed, 110.0f);
         ImGui::TableSetupColumn("Curr Price", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+        if (show_difference)
+            ImGui::TableSetupColumn("Diff", ImGuiTableColumnFlags_WidthFixed, 110.0f);
         ImGui::TableHeadersRow();
 
         if (orders.empty())
@@ -623,6 +795,12 @@ namespace
             ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%dg %ds %dc", my_price.gold, my_price.silver, my_price.copper);
             ImGui::TableNextColumn();
             ImGui::Text("%dg %ds %dc", curr_price.gold, curr_price.silver, curr_price.copper);
+            if (show_difference)
+            {
+                const auto difference = copper_to_price(std::abs(order.curr_price - order.my_price));
+                ImGui::TableNextColumn();
+                ImGui::Text("%dg %ds %dc", difference.gold, difference.silver, difference.copper);
+            }
         }
 
         ImGui::EndTable();
@@ -970,6 +1148,12 @@ void Render::table_child()
     render_tables_for_commands(API::SIGIL_COMMANDS, idx);
     render_tables_for_commands(API::RELIC_COMMANDS, idx);
 
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Watchlist");
+    watchlist_child();
+
     ImGui::EndChild();
 }
 
@@ -1003,7 +1187,7 @@ void Render::my_orders_child()
 
     ImGui::SetNextItemOpen(true, ImGuiCond_Once);
     if (ImGui::CollapsingHeader(("Buy Orders (Not Highest Bid) (" + std::to_string(data.my_orders_buys.size()) + ")###MyOrdersBuysHeader").c_str()))
-        render_my_orders_table("MyOrdersBuysTable", data.my_orders_buys);
+        render_my_orders_table("MyOrdersBuysTable", data.my_orders_buys, true);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1011,7 +1195,7 @@ void Render::my_orders_child()
 
     ImGui::SetNextItemOpen(true, ImGuiCond_Once);
     if (ImGui::CollapsingHeader(("Sell Orders (Not Lowest Sell) (" + std::to_string(data.my_orders_sells.size()) + ")###MyOrdersSellsHeader").c_str()))
-        render_my_orders_table("MyOrdersSellsTable", data.my_orders_sells);
+        render_my_orders_table("MyOrdersSellsTable", data.my_orders_sells, true);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1019,7 +1203,7 @@ void Render::my_orders_child()
 
     ImGui::SetNextItemOpen(false, ImGuiCond_Once);
     if (ImGui::CollapsingHeader(("Buy Orders (Highest Bid) (" + std::to_string(data.my_orders_buys_current.size()) + ")###MyOrdersBuysCurrentHeader").c_str()))
-        render_my_orders_table("MyOrdersBuysCurrentTable", data.my_orders_buys_current);
+        render_my_orders_table("MyOrdersBuysCurrentTable", data.my_orders_buys_current, false);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1027,7 +1211,7 @@ void Render::my_orders_child()
 
     ImGui::SetNextItemOpen(false, ImGuiCond_Once);
     if (ImGui::CollapsingHeader(("Sell Orders (Lowest Sell) (" + std::to_string(data.my_orders_sells_current.size()) + ")###MyOrdersSellsCurrentHeader").c_str()))
-        render_my_orders_table("MyOrdersSellsCurrentTable", data.my_orders_sells_current);
+        render_my_orders_table("MyOrdersSellsCurrentTable", data.my_orders_sells_current, false);
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1074,6 +1258,12 @@ void Render::weekly_child()
 
     if (ImGui::Checkbox("Bosses only", &Settings::RaidBossesOnly))
         Settings::Save(Globals::SettingsPath);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Show dungeons", &Settings::ShowDungeons))
+        Settings::Save(Globals::SettingsPath);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Show world bosses", &Settings::ShowWorldBosses))
+        Settings::Save(Globals::SettingsPath);
 
     if (completions_account_index >= static_cast<int>(accounts.size()))
         completions_account_index = 0;
@@ -1095,7 +1285,7 @@ void Render::weekly_child()
         for (auto account_index = 0; account_index < static_cast<int>(accounts.size()); ++account_index)
         {
             const auto selected = completions_account_index == account_index;
-            if (ImGui::Selectable(accounts[account_index].first.c_str(), selected) && !selected && !weekly_requested)
+            if (ImGui::Selectable(accounts[account_index].first.c_str(), selected) && !selected)
             {
                 completions_account_index = account_index;
             }
@@ -1139,14 +1329,16 @@ void Render::weekly_child()
     }
 
     if (selected_key.empty())
-    {
         ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Set an API key for this account in the Settings tab to check its completions.");
-        return;
-    }
+    else
+        queue_account_refresh(accounts, completions_account_index, weekly_requested, completions_refresh_queue, failed_completions_accounts);
 
-    if (ImGui::Button("Refresh") && !weekly_requested)
+    if (!weekly_requested && !completions_refresh_queue.empty())
     {
-        const auto token = std::wstring(selected_key.begin(), selected_key.end());
+        std::tie(weekly_request_account_name, weekly_request_account_key) = completions_refresh_queue.front();
+        completions_refresh_queue.erase(completions_refresh_queue.begin());
+
+        const auto token = std::wstring(weekly_request_account_key.begin(), weekly_request_account_key.end());
         raids_def_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/raids?ids=all");
         dungeons_def_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/dungeons?ids=all");
         worldbosses_def_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/worldbosses");
@@ -1155,12 +1347,21 @@ void Render::weekly_child()
         account_dungeons_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/account/dungeons?access_token=" + token);
         account_worldbosses_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/account/worldbosses?access_token=" + token);
         wizard_vault_weekly_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/account/wizardsvault/weekly?access_token=" + token);
-        weekly_request_account_key = selected_key;
         weekly_requested = true;
-        weekly_error.clear();
-        weekly_strikes_error.clear();
-        wizard_vault_weekly_error.clear();
+        if (selected_key == weekly_request_account_key)
+        {
+            weekly_error.clear();
+            weekly_strikes_error.clear();
+            wizard_vault_weekly_error.clear();
+        }
     }
+
+    const auto report_failure = [&](std::string error)
+    {
+        if (selected_key == weekly_request_account_key)
+            weekly_error = std::move(error);
+        failed_completions_accounts.insert(weekly_request_account_name);
+    };
 
     if (weekly_requested && raids_def_future.has_value() && dungeons_def_future.has_value() &&
         worldbosses_def_future.has_value() && account_raids_future.has_value() &&
@@ -1176,6 +1377,7 @@ void Render::weekly_child()
             ready(account_dungeons_future) && ready(account_worldbosses_future) &&
             ready(wizard_vault_weekly_future))
         {
+            failed_completions_accounts.erase(weekly_request_account_name);
             try
             {
                 CompletionCache refreshed;
@@ -1217,9 +1419,11 @@ void Render::weekly_child()
                 const auto weekly_strikes = json::parse(weekly_strikes_future->get());
                 if (!parse_weekly_strike_achievement(weekly_strikes, refreshed.cleared_strike_events))
                 {
-                    weekly_strikes_error = weekly_strikes.is_object()
-                                               ? weekly_strikes.value("text", "Unexpected weekly strike achievement response.")
-                                               : "Unexpected weekly strike achievement response.";
+                    failed_completions_accounts.insert(weekly_request_account_name);
+                    if (selected_key == weekly_request_account_key)
+                        weekly_strikes_error = weekly_strikes.is_object()
+                                                   ? weekly_strikes.value("text", "Unexpected weekly strike achievement response.")
+                                                   : "Unexpected weekly strike achievement response.";
                     const auto cached = Settings::CompletionCaches.find(weekly_request_account_key);
                     if (cached != Settings::CompletionCaches.end())
                         refreshed.cleared_strike_events = cached->second.cleared_strike_events;
@@ -1257,7 +1461,9 @@ void Render::weekly_child()
                 }
                 else
                 {
-                    wizard_vault_weekly_error = vault_weekly.value("text", "Unexpected Wizard's Vault response.");
+                    failed_completions_accounts.insert(weekly_request_account_name);
+                    if (selected_key == weekly_request_account_key)
+                        wizard_vault_weekly_error = vault_weekly.value("text", "Unexpected Wizard's Vault response.");
                     const auto cached = Settings::CompletionCaches.find(weekly_request_account_key);
                     if (cached != Settings::CompletionCaches.end())
                         refreshed.wizard_vault_weekly = cached->second.wizard_vault_weekly;
@@ -1281,13 +1487,12 @@ void Render::weekly_child()
                         weekly_loaded = true;
                     }
                 }
-                else if (selected_key == weekly_request_account_key)
-                    weekly_error = std::move(refresh_error);
+                else
+                    report_failure(std::move(refresh_error));
             }
             catch (const std::exception &e)
             {
-                if (selected_key == weekly_request_account_key)
-                    weekly_error = std::string("Failed to parse response: ") + e.what();
+                report_failure(std::string("Failed to parse response: ") + e.what());
             }
 
             raids_def_future.reset();
@@ -1305,11 +1510,12 @@ void Render::weekly_child()
 
     ImGui::SameLine();
     if (weekly_requested)
-        ImGui::TextUnformatted("Loading...");
+        render_refresh_progress(completions_refresh_queue);
     else if (!weekly_error.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", weekly_error.c_str());
-    else if (!weekly_loaded)
+    else if (!weekly_loaded && !selected_key.empty())
         ImGui::TextUnformatted("No saved completion data. Click Refresh to load it.");
+    render_failed_accounts(failed_completions_accounts);
 
     if (!weekly_loaded)
         return;
@@ -1513,10 +1719,12 @@ void Render::weekly_child()
 
     render_daily_raid_rotations(cleared_raid_events, cleared_strike_events);
 
-    render_group("Dungeons (daily reset)", dungeon_defs, cleared_dungeon_paths, "dungeon_");
+    if (Settings::ShowDungeons)
+        render_group("Dungeons (daily reset)", dungeon_defs, cleared_dungeon_paths, "dungeon_");
 
-    ImGui::Spacing();
+    if (Settings::ShowWorldBosses)
     {
+        ImGui::Spacing();
         auto killed_count = 0;
         for (const auto &boss : world_bosses)
             if (killed_world_bosses.count(boss) > 0)
@@ -1555,7 +1763,7 @@ void Render::characters_child()
         for (auto account_index = 0; account_index < static_cast<int>(accounts.size()); ++account_index)
         {
             const auto selected = characters_account_index == account_index;
-            if (ImGui::Selectable(accounts[account_index].first.c_str(), selected) && !selected && !characters_requested)
+            if (ImGui::Selectable(accounts[account_index].first.c_str(), selected) && !selected)
                 characters_account_index = account_index;
             if (selected)
                 ImGui::SetItemDefaultFocus();
@@ -1564,23 +1772,13 @@ void Render::characters_child()
     }
 
     const auto &selected_key = accounts[characters_account_index].second;
-    const auto request_characters = [&]()
-    {
-        const auto url = L"https://api.guildwars2.com/v2/characters?ids=all&access_token=" +
-                         std::wstring(selected_key.begin(), selected_key.end());
-        characters_future = HTTPClient::GetRequestAsync(url);
-        characters_requested = true;
-        characters_error.clear();
-    };
 
     if (loaded_characters_account_key != selected_key)
     {
         loaded_characters_account_key = selected_key;
         characters.clear();
         characters_loaded = false;
-        characters_requested = false;
         characters_error.clear();
-        characters_future.reset();
 
         const auto cached = Settings::CharacterCaches.find(selected_key);
         if (cached != Settings::CharacterCaches.end())
@@ -1588,28 +1786,46 @@ void Render::characters_child()
             characters = cached->second;
             characters_loaded = true;
         }
-        else if (!selected_key.empty())
-            request_characters();
+        else if (!selected_key.empty() && (!characters_requested || characters_request_account_key != selected_key))
+            characters_refresh_queue.insert(characters_refresh_queue.begin(), accounts[characters_account_index]);
     }
 
     if (selected_key.empty())
-    {
         ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Set an API key for this account in the Settings tab to list its characters.");
-        return;
+    else
+        queue_account_refresh(accounts, characters_account_index, characters_requested, characters_refresh_queue, failed_characters_accounts);
+
+    if (!characters_requested && !characters_refresh_queue.empty())
+    {
+        std::tie(characters_request_account_name, characters_request_account_key) = characters_refresh_queue.front();
+        characters_refresh_queue.erase(characters_refresh_queue.begin());
+
+        const auto url = L"https://api.guildwars2.com/v2/characters?ids=all&access_token=" +
+                         std::wstring(characters_request_account_key.begin(), characters_request_account_key.end());
+        characters_future = HTTPClient::GetRequestAsync(url);
+        characters_requested = true;
+        if (selected_key == characters_request_account_key)
+            characters_error.clear();
     }
 
-    if (ImGui::Button("Refresh") && !characters_requested)
-        request_characters();
+    const auto report_failure = [&](std::string error)
+    {
+        if (selected_key == characters_request_account_key)
+            characters_error = std::move(error);
+        failed_characters_accounts.insert(characters_request_account_name);
+    };
 
     ImGui::SameLine();
     if (characters_requested)
-        ImGui::TextUnformatted("Loading...");
+        render_refresh_progress(characters_refresh_queue);
     else if (!characters_error.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", characters_error.c_str());
+    render_failed_accounts(failed_characters_accounts);
 
     if (characters_future.has_value() &&
         characters_future->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
+        failed_characters_accounts.erase(characters_request_account_name);
         try
         {
             const auto j = json::parse(characters_future->get());
@@ -1636,6 +1852,19 @@ void Render::characters_child()
                                 info.inventory_slots += bag.value("size", 0);
                     }
 
+                    /* "equipment" needs the inventories or builds scope */
+                    if (entry.contains("equipment") && entry["equipment"].is_array())
+                    {
+                        constexpr std::array<std::string_view, 3> TOOL_SLOTS = {"Sickle", "Axe", "Pick"};
+                        info.has_equipment = true;
+                        for (const auto &item : entry["equipment"])
+                        {
+                            const auto slot = std::ranges::find(TOOL_SLOTS, item.value("slot", std::string{}));
+                            if (slot != TOOL_SLOTS.end())
+                                info.gathering_tools[slot - TOOL_SLOTS.begin()] = item.value("id", 0);
+                        }
+                    }
+
                     for (const auto &craft : entry.value("crafting", json::array()))
                         info.crafting.push_back(CharacterCrafting{craft.value("discipline", std::string{}),
                                                                   craft.value("rating", 0),
@@ -1644,19 +1873,25 @@ void Render::characters_child()
                     refreshed_characters.push_back(std::move(info));
                 }
 
-                characters = std::move(refreshed_characters);
-                characters_loaded = true;
-                Settings::CharacterCaches[selected_key] = characters;
+                Settings::CharacterCaches[characters_request_account_key] = refreshed_characters;
                 Settings::Save(Globals::SettingsPath);
+                if (std::exchange(gathering_tools_failed, false))
+                    requested_gathering_tools.clear();
+
+                if (selected_key == characters_request_account_key)
+                {
+                    characters = std::move(refreshed_characters);
+                    characters_loaded = true;
+                }
             }
             else if (j.contains("text"))
-                characters_error = j["text"].get<std::string>();
+                report_failure(j["text"].get<std::string>());
             else
-                characters_error = "Unexpected response from GW2 API.";
+                report_failure("Unexpected response from GW2 API.");
         }
         catch (const std::exception &e)
         {
-            characters_error = std::string("Failed to parse response: ") + e.what();
+            report_failure(std::string("Failed to parse response: ") + e.what());
         }
         characters_future.reset();
         characters_requested = false;
@@ -1690,100 +1925,102 @@ void Render::characters_child()
 
     ImGui::Spacing();
 
-    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                                      ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable |
-                                      ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY;
-    const auto table_width = min(ImGui::GetContentRegionAvail().x, 1000.0f);
-    if (!ImGui::BeginTable("CharactersTable", 9, flags, ImVec2(table_width, 400.0f)))
-        return;
-
-    ImGui::TableSetupScrollFreeze(0, 1);
-    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, 150.0f, 0);
-    ImGui::TableSetupColumn("Lvl", ImGuiTableColumnFlags_WidthFixed, 35.0f, 1);
-    ImGui::TableSetupColumn("Profession", ImGuiTableColumnFlags_WidthFixed, 100.0f, 2);
-    ImGui::TableSetupColumn("Race", ImGuiTableColumnFlags_WidthFixed, 70.0f, 3);
-    ImGui::TableSetupColumn("Played", ImGuiTableColumnFlags_WidthFixed, 90.0f, 4);
-    ImGui::TableSetupColumn("Created", ImGuiTableColumnFlags_WidthFixed, 90.0f, 5);
-    ImGui::TableSetupColumn("Deaths", ImGuiTableColumnFlags_WidthFixed, 60.0f, 6);
-    ImGui::TableSetupColumn("Deaths/h", ImGuiTableColumnFlags_WidthFixed, 70.0f, 7);
-    ImGui::TableSetupColumn("Slots", ImGuiTableColumnFlags_WidthFixed, 50.0f, 8);
-    ImGui::TableHeadersRow();
-
-    if (auto *sort_specs = ImGui::TableGetSortSpecs();
-        sort_specs != nullptr && sort_specs->SpecsDirty && sort_specs->SpecsCount > 0)
+    /* the name column takes the remaining width, unless the columns have to be scrolled sideways */
+    const auto is_narrow = ImGui::GetContentRegionAvail().x < characters_table_width;
+    const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY |
+                                  (is_narrow ? ImGuiTableFlags_ScrollX : ImGuiTableFlags_None);
+    const auto table_width = min(ImGui::GetContentRegionAvail().x, max(characters_table_width, 1000.0f));
+    if (ImGui::BeginTable(is_narrow ? "CharactersTable" : "WideCharactersTable", 9, flags, ImVec2(table_width, 400.0f)))
     {
-        const auto &spec = sort_specs->Specs[0];
-        const auto compare = [&](const CharacterInfo &lhs, const CharacterInfo &rhs)
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Name", (is_narrow ? ImGuiTableColumnFlags_WidthFixed : ImGuiTableColumnFlags_WidthStretch) | ImGuiTableColumnFlags_DefaultSort, 0.0f, 0);
+        ImGui::TableSetupColumn("Lvl", ImGuiTableColumnFlags_WidthFixed, 0.0f, 1);
+        ImGui::TableSetupColumn("Profession", ImGuiTableColumnFlags_WidthFixed, 0.0f, 2);
+        ImGui::TableSetupColumn("Race", ImGuiTableColumnFlags_WidthFixed, 0.0f, 3);
+        ImGui::TableSetupColumn("Played", ImGuiTableColumnFlags_WidthFixed, 0.0f, 4);
+        ImGui::TableSetupColumn("Created", ImGuiTableColumnFlags_WidthFixed, 0.0f, 5);
+        ImGui::TableSetupColumn("Deaths", ImGuiTableColumnFlags_WidthFixed, 0.0f, 6);
+        ImGui::TableSetupColumn("Deaths/h", ImGuiTableColumnFlags_WidthFixed, 0.0f, 7);
+        ImGui::TableSetupColumn("Slots", ImGuiTableColumnFlags_WidthFixed, 0.0f, 8);
+        ImGui::TableHeadersRow();
+
+        if (auto *sort_specs = ImGui::TableGetSortSpecs();
+            sort_specs != nullptr && sort_specs->SpecsCount > 0)
         {
-            switch (spec.ColumnUserID)
+            const auto &spec = sort_specs->Specs[0];
+            const auto compare = [&](const CharacterInfo &lhs, const CharacterInfo &rhs)
             {
-            case 1:
-                return lhs.level < rhs.level;
-            case 2:
-                return lhs.profession < rhs.profession;
-            case 3:
-                return lhs.race < rhs.race;
-            case 4:
-                return lhs.age_seconds < rhs.age_seconds;
-            case 5:
-                return lhs.created < rhs.created;
-            case 6:
-                return lhs.deaths < rhs.deaths;
-            case 7:
-                return deaths_per_hour(lhs.deaths, lhs.age_seconds) < deaths_per_hour(rhs.deaths, rhs.age_seconds);
-            case 8:
-                return lhs.inventory_slots < rhs.inventory_slots;
-            default:
-                return lhs.name < rhs.name;
-            }
-        };
+                switch (spec.ColumnUserID)
+                {
+                case 1:
+                    return lhs.level < rhs.level;
+                case 2:
+                    return lhs.profession < rhs.profession;
+                case 3:
+                    return lhs.race < rhs.race;
+                case 4:
+                    return lhs.age_seconds < rhs.age_seconds;
+                case 5:
+                    return lhs.created < rhs.created;
+                case 6:
+                    return lhs.deaths < rhs.deaths;
+                case 7:
+                    return deaths_per_hour(lhs.deaths, lhs.age_seconds) < deaths_per_hour(rhs.deaths, rhs.age_seconds);
+                case 8:
+                    return lhs.inventory_slots < rhs.inventory_slots;
+                default:
+                    return lhs.name < rhs.name;
+                }
+            };
 
-        const auto ascending = spec.SortDirection == ImGuiSortDirection_Ascending;
-        std::sort(characters.begin(), characters.end(),
-                  [&](const CharacterInfo &lhs, const CharacterInfo &rhs)
-                  { return ascending ? compare(lhs, rhs) : compare(rhs, lhs); });
-        sort_specs->SpecsDirty = false;
+            const auto ascending = spec.SortDirection == ImGuiSortDirection_Ascending;
+            std::ranges::stable_sort(characters, [&](const CharacterInfo &lhs, const CharacterInfo &rhs)
+                                     { return ascending ? compare(lhs, rhs) : compare(rhs, lhs); });
+        }
+
+        for (const auto &info : characters)
+        {
+            ImGui::TableNextRow();
+
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(info.name.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%d", info.level);
+
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(info.profession.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(info.race.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%lldh %lldm", info.age_seconds / 3600, (info.age_seconds % 3600) / 60);
+
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(info.created.substr(0, 10).c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%d", info.deaths);
+
+            ImGui::TableNextColumn();
+            if (info.age_seconds > 0)
+                ImGui::Text("%.2f", deaths_per_hour(info.deaths, info.age_seconds));
+            else
+                ImGui::TextDisabled("-");
+
+            ImGui::TableNextColumn();
+            if (info.has_inventory)
+                ImGui::Text("%d", info.inventory_slots);
+            else
+                ImGui::TextDisabled("-");
+        }
+
+        const auto *table = ImGui::GetCurrentContext()->CurrentTable;
+        ImGui::EndTable();
+        characters_table_width = table->ColumnsAutoFitWidth + ImGui::GetStyle().ScrollbarSize;
     }
-
-    for (const auto &info : characters)
-    {
-        ImGui::TableNextRow();
-
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(info.name.c_str());
-
-        ImGui::TableNextColumn();
-        ImGui::Text("%d", info.level);
-
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(info.profession.c_str());
-
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(info.race.c_str());
-
-        ImGui::TableNextColumn();
-        ImGui::Text("%lldh %lldm", info.age_seconds / 3600, (info.age_seconds % 3600) / 60);
-
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(info.created.substr(0, 10).c_str());
-
-        ImGui::TableNextColumn();
-        ImGui::Text("%d", info.deaths);
-
-        ImGui::TableNextColumn();
-        if (info.age_seconds > 0)
-            ImGui::Text("%.2f", deaths_per_hour(info.deaths, info.age_seconds));
-        else
-            ImGui::TextDisabled("-");
-
-        ImGui::TableNextColumn();
-        if (info.has_inventory)
-            ImGui::Text("%d", info.inventory_slots);
-        else
-            ImGui::TextDisabled("-");
-    }
-
-    ImGui::EndTable();
 
     ImGui::Spacing();
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Crafting");
@@ -1808,6 +2045,107 @@ void Render::characters_child()
                 ImGui::TextDisabled("%s %d", craft.discipline.c_str(), craft.rating);
         }
     }
+
+    render_infinite_gathering_tools();
+}
+
+void Render::update_infinite_gathering_tools()
+{
+    if (gathering_tools_future.has_value())
+    {
+        if (gathering_tools_future->wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+
+        try
+        {
+            const auto items = json::parse(gathering_tools_future->get());
+            gathering_tools_failed = !items.is_array();
+            if (items.is_array())
+            {
+                for (const auto &item : items)
+                {
+                    if (is_infinite_gathering_tool(item))
+                        infinite_gathering_tools[item.value("id", 0)] = item.value("name", std::string{});
+                }
+            }
+        }
+        catch (const std::exception &)
+        {
+            gathering_tools_failed = true;
+        }
+        gathering_tools_future.reset();
+    }
+
+    std::wstring ids;
+    for (const auto &info : characters)
+    {
+        for (const auto tool : info.gathering_tools)
+        {
+            if (tool != 0 && requested_gathering_tools.insert(tool).second)
+                ids += (ids.empty() ? L"" : L",") + std::to_wstring(tool);
+        }
+    }
+    if (!ids.empty())
+        gathering_tools_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/items?lang=en&ids=" + ids);
+}
+
+void Render::render_infinite_gathering_tools()
+{
+    update_infinite_gathering_tools();
+
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Infinite Gathering Tools");
+    ImGui::Separator();
+
+    if (std::ranges::none_of(characters, &CharacterInfo::has_equipment))
+    {
+        ImGui::TextDisabled("Click Refresh to look up the equipped tools. The API key needs the \"inventories\" scope.");
+        return;
+    }
+    if (gathering_tools_future.has_value())
+    {
+        ImGui::TextUnformatted("Loading...");
+        return;
+    }
+    if (gathering_tools_failed)
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Some tools could not be looked up. Click Refresh to try again.");
+
+    const auto is_infinite = [&](const int tool)
+    { return infinite_gathering_tools.contains(tool); };
+    const auto has_infinite_tool = [&](const CharacterInfo &info)
+    { return std::ranges::any_of(info.gathering_tools, is_infinite); };
+    if (std::ranges::none_of(characters, has_infinite_tool))
+    {
+        ImGui::TextDisabled("No character has an infinite gathering tool equipped.");
+        return;
+    }
+
+    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg;
+    if (ImGui::BeginTable("InfiniteGatheringToolsTable", 4, flags, ImVec2(min(ImGui::GetContentRegionAvail().x, 1000.0f), 0.0f)))
+    {
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Harvesting", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Logging", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Mining", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+
+        for (const auto &info : characters | std::views::filter(has_infinite_tool))
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(info.name.c_str());
+            for (const auto tool : info.gathering_tools)
+            {
+                ImGui::TableNextColumn();
+                if (is_infinite(tool))
+                    ImGui::TextWrapped("%s", infinite_gathering_tools[tool].c_str());
+                else
+                    ImGui::TextDisabled("-");
+            }
+        }
+
+        ImGui::EndTable();
+    }
 }
 
 void Render::render_note_input(const std::string &account_name)
@@ -1815,16 +2153,236 @@ void Render::render_note_input(const std::string &account_name)
     auto &buffer = note_buffers[account_name];
     if (buffer.empty())
     {
-        buffer.assign(NOTE_BUFFER_SIZE, '\0');
-        strncpy_s(buffer.data(), buffer.size(), SquadNotes::GetNote(account_name).c_str(), _TRUNCATE);
+        const auto note = SquadNotes::GetNote(account_name);
+        buffer.assign(note.size() + NOTE_BUFFER_SIZE, '\0');
+        std::ranges::copy(note, buffer.begin());
     }
 
+    ImGui::PushID(input_generation);
     ImGui::PushID(account_name.c_str());
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##Note", "Add a note...", buffer.data(), buffer.size());
     if (ImGui::IsItemDeactivatedAfterEdit())
         SquadNotes::SetNote(account_name, buffer.data());
     ImGui::PopID();
+    ImGui::PopID();
+}
+
+void Render::render_squad_notes_sync()
+{
+    const auto sync_enabled = !Settings::SquadNotesSyncFolder.empty();
+    if (!ImGui::CollapsingHeader(sync_enabled ? "Sync with Friends (on)###SquadNotesSync" : "Sync with Friends (off)###SquadNotesSync"))
+        return;
+
+    const auto status = SquadNotesSync::GetStatus();
+    if (status.removal_pending)
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Your file could not be removed from the previous folder yet. Trying again...");
+
+    if (FileDialog::IsOpen())
+        ImGui::TextDisabled("Choosing...");
+    else if (own_squad_notes_name().empty())
+        ImGui::TextDisabled("Enter your name to choose a folder.");
+    else
+    {
+        if (ImGui::Button(sync_enabled ? "Change Folder" : "Choose Shared Folder"))
+        {
+            picking_sync_folder = true;
+            FileDialog::OpenFolder(L"Select the folder you share with your friends");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pick a OneDrive, Google Drive or Dropbox folder that all of you have access to.\nYour notes and how often you saw each account are shared there.");
+    }
+
+    if (!sync_enabled)
+        return;
+
+    ImGui::SameLine();
+    if (ImGui::Button("Sync Now"))
+        SquadNotesSync::SyncNow();
+    ImGui::SameLine();
+    if (ImGui::Button("Stop Sharing"))
+    {
+        SquadNotes::KeepSyncedNotes();
+        Settings::SquadNotesSyncFolder.clear();
+        Settings::Save(Globals::SettingsPath);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Turns the sync off and removes your file from the shared folder.\nThe notes of your friends stay in \"Merged Notes\".");
+
+    ImGui::TextWrapped("Folder: %s", Settings::SquadNotesSyncFolder.c_str());
+
+    if (!status.error.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", status.error.c_str());
+    if (status.last_sync.empty())
+        return;
+
+    std::string friends;
+    for (const auto &name : status.friends)
+        friends += (friends.empty() ? "" : ", ") + name;
+    ImGui::TextWrapped("Last sync %s | %s", status.last_sync.c_str(),
+                       friends.empty() ? "no friends in this folder yet" : ("Friends: " + friends).c_str());
+    if (status.unreadable_files > 0)
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%d file(s) in this folder cannot be read right now.", status.unreadable_files);
+}
+
+void Render::update_squad_notes_sync()
+{
+    auto config = std::array{Settings::SquadNotesSyncFolder, own_squad_notes_name(), Settings::SquadNotesId};
+    /* wait until the name is typed to the end */
+    if (config == applied_sync_config || ImGui::IsAnyItemActive())
+        return;
+
+    SquadNotesSync::Configure(config[0], config[1], config[2]);
+    applied_sync_config = std::move(config);
+}
+
+void Render::render_squad_notes_sharing()
+{
+    static char own_name[64] = {};
+    static bool own_name_initialized = false;
+    if (!own_name_initialized)
+    {
+        strncpy_s(own_name, Settings::SquadNotesName.c_str(), _TRUNCATE);
+        own_name_initialized = true;
+    }
+
+    if (FileDialog::IsOpen())
+        ImGui::TextDisabled("Choosing a file...");
+    else if (ImGui::Button("Merge"))
+    {
+        squad_notes_message.clear();
+        picking_sync_folder = false;
+        FileDialog::OpenJson(L"Select a squad notes file to merge");
+    }
+    else if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Add the notes from another player's file.\nThey are shown under that player's name and do not change your own notes.");
+
+    ImGui::SameLine();
+    if (ImGui::Button("Show My File"))
+        show_own_squad_notes_file();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Create a file with your notes and show it in its folder, so you can send it to a friend.");
+
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Your name");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(160.0f);
+    const auto account_name = own_account_name();
+    if (ImGui::InputTextWithHint("##OwnSquadNotesName", account_name.empty() ? "Account or nickname" : account_name.c_str(), own_name, sizeof(own_name)))
+        Settings::SquadNotesName = own_name;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Your friends see your notes under this name.\nLeave it empty to use your account name.");
+    if (ImGui::IsItemDeactivatedAfterEdit())
+        Settings::Save(Globals::SettingsPath);
+
+    if (!squad_notes_message.empty())
+        ImGui::TextColored(squad_notes_message_is_error ? ImVec4(1.0f, 0.3f, 0.3f, 1.0f) : ImVec4(0.4f, 1.0f, 0.4f, 1.0f),
+                           "%s", squad_notes_message.c_str());
+
+    if (unnamed_notes.has_value())
+    {
+        ImGui::TextUnformatted("Whose notes are these?");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(160.0f);
+        /* a new ID per file, because ImGui would keep the undo history of the previous name */
+        ImGui::PushID(unnamed_notes_generation);
+        ImGui::InputTextWithHint("##UnnamedNotesName", "Account or nickname", unnamed_notes_name, sizeof(unnamed_notes_name));
+        ImGui::PopID();
+        ImGui::SameLine();
+        if (ImGui::Button("Merge##UnnamedNotes") && unnamed_notes_name[0] != '\0')
+        {
+            unnamed_notes->name = unnamed_notes_name;
+            merge_squad_notes(std::move(*unnamed_notes));
+            unnamed_notes.reset();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##UnnamedNotes"))
+            unnamed_notes.reset();
+    }
+
+    const auto people = SquadNotes::MergedPeople();
+    if (!people.empty() && ImGui::CollapsingHeader(std::format("Merged Notes ({})###MergedSquadNotes", people.size()).c_str()))
+    {
+        for (std::size_t index = 0; index < people.size(); ++index)
+        {
+            ImGui::PushID(static_cast<int>(index));
+            if (ImGui::SmallButton("Remove"))
+                SquadNotes::RemoveMergedNotes(index);
+            ImGui::PopID();
+            ImGui::SameLine();
+            ImGui::Text("%s | %zu note(s) | %s", people[index].name.c_str(), people[index].note_count, people[index].updated.c_str());
+        }
+    }
+
+    render_squad_notes_sync();
+}
+
+void Render::show_own_squad_notes_file()
+{
+    ensure_squad_notes_id();
+    const auto name = own_squad_notes_name();
+    auto file_name = "gw2hb_notes_" + (name.empty() ? std::string("me") : name) + ".json";
+    std::ranges::replace_if(file_name, [](const char character)
+                            { return std::string_view("<>:\"/\\|?*").find(character) != std::string_view::npos; }, '_');
+
+    auto path = Globals::SquadNotesPath.parent_path() / std::u8string(file_name.begin(), file_name.end());
+    squad_notes_message_is_error = !SquadNotes::WriteSharedNotes(path, SquadNotes::OwnNotes(Settings::SquadNotesId, name));
+    if (squad_notes_message_is_error)
+    {
+        squad_notes_message = "Your file could not be written.";
+        return;
+    }
+
+    squad_notes_message.clear();
+    /* explorer only accepts backslashes here */
+    const auto arguments = L"/select,\"" + path.make_preferred().wstring() + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void Render::merge_squad_notes(SharedNotes shared)
+{
+    const auto name = shared.name;
+    const auto note_count = SquadNotes::CountTexts(shared);
+    squad_notes_message_is_error = !SquadNotes::AddMergedNotes(std::move(shared));
+    squad_notes_message = squad_notes_message_is_error ? std::format("You already have newer notes from {}.", name)
+                                                       : std::format("Merged {} note(s) from {}.", note_count, name);
+}
+
+void Render::apply_picked_squad_notes_path()
+{
+    const auto path = FileDialog::TakeResult();
+    if (!path.has_value())
+        return;
+
+    if (picking_sync_folder)
+    {
+        const auto folder = path->u8string();
+        Settings::SquadNotesSyncFolder.assign(folder.begin(), folder.end());
+        ensure_squad_notes_id();
+        Settings::Save(Globals::SettingsPath);
+        return;
+    }
+
+    unnamed_notes.reset();
+    squad_notes_message_is_error = true;
+    std::error_code error;
+    auto shared = SquadNotes::ReadSharedNotes(*path);
+    if (!shared.has_value())
+        squad_notes_message = "That file is not a valid squad notes file.";
+    else if (std::filesystem::equivalent(*path, Globals::SquadNotesPath, error) ||
+             (!shared->id.empty() && shared->id == Settings::SquadNotesId))
+        squad_notes_message = "That is your own file.";
+    else if (SquadNotes::CountTexts(*shared) == 0)
+        squad_notes_message = "No squad notes found in that file.";
+    else if (!shared->name.empty())
+        merge_squad_notes(std::move(*shared));
+    else
+    {
+        squad_notes_message.clear();
+        unnamed_notes = std::move(shared);
+        unnamed_notes_name[0] = '\0';
+        ++unnamed_notes_generation;
+    }
 }
 
 void Render::squad_notes_child()
@@ -1837,6 +2395,13 @@ void Render::squad_notes_child()
                            "RTAPI is not loaded - squad members can only be tracked while it is running.");
 
     const auto squad = SquadNotes::CurrentSquad();
+    const auto own_notes = SquadNotes::AllNotes();
+    const auto friend_notes = SquadNotes::AllFriendNotes();
+    const auto shared_notes = [&](const std::string &account_name)
+    {
+        const auto shared = friend_notes.find(account_name);
+        return shared != friend_notes.end() ? shared->second : std::vector<FriendNote>{};
+    };
     const char *group_label = "Group";
     if (rtapi_available)
     {
@@ -1866,24 +2431,29 @@ void Render::squad_notes_child()
 
     ImGui::Spacing();
 
-    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                                      ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY;
+    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+    constexpr auto min_table_height = 120.0f;
+    const auto tables_height = ImGui::GetContentRegionAvail().y - squad_notes_controls_height;
+    const auto squad_table_height = show_all_account_notes ? (std::min)(tables_height / 2.0f, 260.0f) : tables_height;
     if (squad.empty())
     {
         ImGui::TextDisabled("Nobody in the squad right now.");
     }
-    else if (ImGui::BeginTable("SquadNotesTable", 4, flags, ImVec2(0.0f, 260.0f)))
+    else if (ImGui::BeginTable("SquadNotesTable", 6, flags, ImVec2(0.0f, (std::max)(squad_table_height, min_table_height))))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Sub", ImGuiTableColumnFlags_WidthFixed, 35.0f);
-        ImGui::TableSetupColumn("Account", ImGuiTableColumnFlags_WidthFixed, 170.0f);
-        ImGui::TableSetupColumn("Character", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Sub", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Account", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Character", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("From", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Seen", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Note", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
+        auto account_index = 0;
         for (const auto &member : squad)
         {
-            ImGui::TableNextRow();
+            next_note_row(account_index);
             ImGui::TableNextColumn();
             if (member.subgroup > 0)
                 ImGui::Text("%d", member.subgroup);
@@ -1904,17 +2474,41 @@ void Render::squad_notes_child()
             ImGui::TextUnformatted(member.character_name.c_str());
 
             ImGui::TableNextColumn();
+            ImGui::TextUnformatted("You");
+
+            ImGui::TableNextColumn();
+            const auto own_note = own_notes.find(member.account_name);
+            ImGui::Text("%dx", own_note != own_notes.end() ? own_note->second.times_seen : 0);
+
+            ImGui::TableNextColumn();
             render_note_input(member.account_name);
+
+            for (const auto &friend_note : shared_notes(member.account_name))
+            {
+                next_note_row(account_index);
+                ImGui::TableSetColumnIndex(3);
+                render_friend_name(friend_note);
+                ImGui::TableNextColumn();
+                ImGui::Text("%dx", friend_note.entry.times_seen);
+                ImGui::TableNextColumn();
+                ImGui::TextWrapped("%s", friend_note.entry.note.c_str());
+            }
+            ++account_index;
         }
 
         ImGui::EndTable();
     }
 
+    const auto controls_start = ImGui::GetCursorPosY();
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
     ImGui::Checkbox("Show all saved accounts", &show_all_account_notes);
+    ImGui::SameLine();
+    render_squad_notes_sharing();
+    squad_notes_controls_height = ImGui::GetCursorPosY() - controls_start;
+
     if (!show_all_account_notes)
         return;
 
@@ -1943,24 +2537,34 @@ void Render::squad_notes_child()
     };
     const auto filter = to_lower(account_filter);
 
-    const auto all_notes = SquadNotes::AllNotes();
+    auto all_notes = own_notes;
+    for (const auto &[account_name, shared] : friend_notes)
+    {
+        if (std::ranges::any_of(shared, [](const FriendNote &friend_note)
+                                { return !friend_note.entry.note.empty(); }))
+            all_notes.try_emplace(account_name);
+    }
     std::string account_to_remove;
 
-    if (ImGui::BeginTable("AllAccountNotesTable", 4, flags, ImVec2(0.0f, 260.0f)))
+    squad_notes_controls_height = ImGui::GetCursorPosY() - controls_start;
+    if (ImGui::BeginTable("AllAccountNotesTable", 6, flags, ImVec2(0.0f, (std::max)(ImGui::GetContentRegionAvail().y, min_table_height))))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Account", ImGuiTableColumnFlags_WidthFixed, 170.0f);
-        ImGui::TableSetupColumn("Last Seen", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("Account", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("From", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Last Seen", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Seen", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Note", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##Actions", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+        ImGui::TableSetupColumn("##Actions", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableHeadersRow();
 
+        auto account_index = 0;
         for (const auto &[account_name, note] : all_notes)
         {
             if (!filter.empty() && to_lower(account_name).find(filter) == std::string::npos)
                 continue;
 
-            ImGui::TableNextRow();
+            next_note_row(account_index);
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(account_name.c_str());
             if (ImGui::IsItemHovered() && !note.last_character.empty())
@@ -1971,14 +2575,34 @@ void Render::squad_notes_child()
             }
 
             ImGui::TableNextColumn();
+            ImGui::TextUnformatted("You");
+
+            ImGui::TableNextColumn();
             ImGui::TextUnformatted(note.last_seen.c_str());
+
+            ImGui::TableNextColumn();
+            ImGui::Text("%dx", note.times_seen);
 
             ImGui::TableNextColumn();
             render_note_input(account_name);
 
             ImGui::TableNextColumn();
-            if (ImGui::SmallButton(("Remove##" + account_name).c_str()))
+            if (own_notes.contains(account_name) && ImGui::SmallButton(("Remove##" + account_name).c_str()))
                 account_to_remove = account_name;
+
+            for (const auto &friend_note : shared_notes(account_name))
+            {
+                next_note_row(account_index);
+                ImGui::TableSetColumnIndex(1);
+                render_friend_name(friend_note);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(friend_note.entry.last_seen.c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("%dx", friend_note.entry.times_seen);
+                ImGui::TableNextColumn();
+                ImGui::TextWrapped("%s", friend_note.entry.note.c_str());
+            }
+            ++account_index;
         }
 
         ImGui::EndTable();
@@ -1988,7 +2612,231 @@ void Render::squad_notes_child()
     {
         SquadNotes::RemoveAccount(account_to_remove);
         note_buffers.erase(account_to_remove);
+        /* new IDs for the note fields, because ImGui would apply the undo history of the removed text to the empty one */
+        ++input_generation;
     }
+}
+
+void Render::request_minis()
+{
+    const auto token = std::wstring(Settings::APIKey.begin(), Settings::APIKey.end());
+    account_minis_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/account/minis?access_token=" + token);
+    minis_def_future = HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/minis?lang=en&ids=all");
+    mini_price_futures.clear();
+    locked_minis.clear();
+    tradeable_minis.clear();
+    account_bound_minis.clear();
+    unlocked_minis.clear();
+    minis_loaded = false;
+    mini_prices_incomplete = false;
+    minis_error.clear();
+}
+
+void Render::store_minis()
+{
+    if (minis_loaded)
+        return;
+
+    if (account_minis_future.has_value() && minis_def_future.has_value())
+    {
+        if (!is_ready(*account_minis_future) || !is_ready(*minis_def_future))
+            return;
+
+        try
+        {
+            const auto account_json = json::parse(account_minis_future->get());
+            const auto minis_json = json::parse(minis_def_future->get());
+            if (account_json.is_array() && minis_json.is_array())
+            {
+                const auto owned = account_json.get<std::set<int>>();
+                for (const auto &mini : minis_json)
+                {
+                    /* the API lists unreleased minis with placeholder names like "((208738))" */
+                    auto name = mini.value("name", std::string{});
+                    if (name.empty() || name.starts_with("(("))
+                        continue;
+
+                    if (owned.contains(mini.value("id", 0)))
+                        unlocked_minis.push_back(std::move(name));
+                    else
+                        locked_minis.push_back(MiniEntry{std::move(name), mini.value("item_id", 0)});
+                }
+                std::ranges::sort(unlocked_minis);
+
+                for (size_t start = 0; start < locked_minis.size(); start += MINI_PRICE_BATCH_SIZE)
+                {
+                    std::wstring ids;
+                    for (size_t i = start; i < locked_minis.size() && i < start + MINI_PRICE_BATCH_SIZE; ++i)
+                    {
+                        if (!ids.empty())
+                            ids += L",";
+                        ids += std::to_wstring(locked_minis[i].item_id);
+                    }
+                    mini_price_futures.push_back(HTTPClient::GetRequestAsync(L"https://api.guildwars2.com/v2/commerce/prices?ids=" + ids));
+                }
+            }
+            else
+            {
+                const auto &response = account_json.is_array() ? minis_json : account_json;
+                minis_error = response.value("text", std::string{"Unexpected response from GW2 API."});
+            }
+        }
+        catch (const std::exception &e)
+        {
+            minis_error = std::string("Failed to parse response: ") + e.what();
+        }
+
+        account_minis_future.reset();
+        minis_def_future.reset();
+        minis_loaded = !minis_error.empty();
+        return;
+    }
+
+    if (!std::ranges::all_of(mini_price_futures, is_ready))
+        return;
+
+    for (size_t batch = 0; batch < mini_price_futures.size(); ++batch)
+    {
+        std::map<int, int> prices;
+        auto answered = false;
+        try
+        {
+            const auto response = json::parse(mini_price_futures[batch].get());
+            if (response.is_array())
+            {
+                for (const auto &entry : response)
+                    prices[entry.value("id", 0)] = entry.at("sells").value("unit_price", 0);
+                answered = true;
+            }
+            else
+                answered = response.value("text", std::string{}) == "all ids provided are invalid";
+        }
+        catch (const std::exception &)
+        {
+            /* handled below like any other batch without an answer */
+        }
+        if (!answered)
+            mini_prices_incomplete = true;
+
+        /* the API has a price entry for every tradeable item, so a mini without one is account bound */
+        const auto start = batch * MINI_PRICE_BATCH_SIZE;
+        for (size_t i = start; i < locked_minis.size() && i < start + MINI_PRICE_BATCH_SIZE; ++i)
+        {
+            auto &mini = locked_minis[i];
+            const auto price = prices.find(mini.item_id);
+            if (price != prices.end())
+                mini.instant_buy = price->second;
+            else if (answered)
+            {
+                account_bound_minis.push_back(std::move(mini.name));
+                continue;
+            }
+            tradeable_minis.push_back(std::move(mini));
+        }
+    }
+    mini_price_futures.clear();
+    locked_minis.clear();
+
+    std::ranges::sort(account_bound_minis);
+    std::ranges::sort(tradeable_minis, [](const MiniEntry &lhs, const MiniEntry &rhs)
+                      {
+                          if ((lhs.instant_buy == 0) != (rhs.instant_buy == 0))
+                              return rhs.instant_buy == 0;
+                          if (lhs.instant_buy != rhs.instant_buy)
+                              return lhs.instant_buy < rhs.instant_buy;
+                          return lhs.name < rhs.name; });
+    minis_loaded = true;
+}
+
+void Render::render_minis()
+{
+    const auto status = !minis_loaded          ? std::string{"loading"}
+                        : !minis_error.empty() ? std::string{"error"}
+                                               : std::to_string(tradeable_minis.size() + account_bound_minis.size()) + " missing";
+    if (!render_section_header("Minis (" + status + ")###Minis", MINIS_SECTION_COLOR))
+        return;
+
+    if (!minis_loaded)
+    {
+        ImGui::TextUnformatted("Loading...");
+        return;
+    }
+
+    if (!minis_error.empty())
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%s", minis_error.c_str());
+        return;
+    }
+
+    if (mini_prices_incomplete)
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Some prices could not be loaded. Account bound minis may be listed as tradeable.");
+
+    const auto render_name = [](const std::string &name)
+    {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(name.c_str());
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        {
+            ImGui::SetClipboardText(name.c_str());
+            copied_name_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            copied_name_popup_requested = true;
+        }
+    };
+
+    constexpr ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+    if (ImGui::TreeNodeEx("TradeableMinis", ImGuiTreeNodeFlags_DefaultOpen, "Tradeable (%zu)", tradeable_minis.size()))
+    {
+        if (ImGui::BeginTable("TradeableMinisTable", 2, flags, ImVec2(0.0f, 300.0f)))
+        {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Mini", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Price", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(tradeable_minis.size()));
+            while (clipper.Step())
+            {
+                for (auto index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+                {
+                    const auto &mini = tradeable_minis[static_cast<size_t>(index)];
+                    render_name(mini.name);
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(mini.instant_buy > 0 ? collection_price_to_string(mini.instant_buy).c_str() : "-");
+                }
+            }
+
+            end_table_with_pinned_header();
+        }
+        ImGui::TreePop();
+    }
+
+    const auto render_name_list = [&](const char *id, const char *label, const std::vector<std::string> &names)
+    {
+        if (!ImGui::TreeNode(id, "%s (%zu)", label, names.size()))
+            return;
+
+        if (ImGui::BeginTable("NameTable", 1, flags, ImVec2(0.0f, 300.0f)))
+        {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Mini", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(names.size()));
+            while (clipper.Step())
+            {
+                for (auto index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+                    render_name(names[static_cast<size_t>(index)]);
+            }
+
+            end_table_with_pinned_header();
+        }
+        ImGui::TreePop();
+    };
+    render_name_list("AccountBoundMinis", "Account bound", account_bound_minis);
+    render_name_list("UnlockedMinis", "Unlocked", unlocked_minis);
 }
 
 void Render::collections_child()
@@ -2006,7 +2854,10 @@ void Render::collections_child()
         account_skins_requested = true;
         account_skins_loaded = false;
         account_skins_error.clear();
+        request_minis();
     }
+
+    store_minis();
 
     if (account_skins_future.has_value() &&
         account_skins_future->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
@@ -2144,8 +2995,9 @@ void Render::collections_child()
 
     if (CollectionSkins::COLLECTIONS.empty())
     {
-        ImGui::Spacing();
         ImGui::TextUnformatted("No collection data. Run scripts/scrape_bl_collections.py to populate it.");
+        ImGui::Spacing();
+        render_minis();
         return;
     }
 
@@ -2241,18 +3093,6 @@ void Render::collections_child()
         const auto sign = negative ? "-" : "+";
         return sign + std::to_string(gold) + "g";
     };
-    const auto price_display = [](int copper)
-    {
-        const auto p = copper_to_price(copper);
-        std::string value = std::to_string(p.gold) + "g";
-
-        if (Settings::ShowCollectionPriceSilver)
-            value += " " + std::to_string(p.silver) + "s";
-        if (Settings::ShowCollectionPriceCopper)
-            value += " " + std::to_string(p.copper) + "c";
-
-        return value;
-    };
 
     const auto render_locked_collection = [&](const LockedCollection &entry)
     {
@@ -2319,13 +3159,13 @@ void Render::collections_child()
 
                 ImGui::TableNextColumn();
                 if (row.has_price)
-                    ImGui::TextUnformatted(price_display(row.buy_order).c_str());
+                    ImGui::TextUnformatted(collection_price_to_string(row.buy_order).c_str());
                 else
                     ImGui::TextUnformatted("-");
 
                 ImGui::TableNextColumn();
                 if (row.has_price)
-                    ImGui::TextUnformatted(price_display(row.instant_buy).c_str());
+                    ImGui::TextUnformatted(collection_price_to_string(row.instant_buy).c_str());
                 else
                     ImGui::TextUnformatted("-");
 
@@ -2344,12 +3184,12 @@ void Render::collections_child()
             ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Total");
             ImGui::TableNextColumn();
             {
-                const auto value = price_display(static_cast<int>(entry.total_buy_order));
+                const auto value = collection_price_to_string(static_cast<int>(entry.total_buy_order));
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
             }
             ImGui::TableNextColumn();
             {
-                const auto value = price_display(static_cast<int>(entry.total_instant_buy));
+                const auto value = collection_price_to_string(static_cast<int>(entry.total_instant_buy));
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", value.c_str());
             }
             ImGui::TableNextColumn();
@@ -2358,7 +3198,7 @@ void Render::collections_child()
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", signed_coins_str(diff).c_str());
             }
 
-            ImGui::EndTable();
+            end_table_with_pinned_header();
         }
     };
 
@@ -2372,10 +3212,7 @@ void Render::collections_child()
         grand_total_diff += entry.total_instant_buy - entry.total_buy_order;
     }
 
-    ImGui::Spacing();
-    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "Locked (%zu)", priced.size());
-    ImGui::SameLine();
-    ImGui::TextUnformatted("Sort:");
+    ImGui::TextUnformatted("Sort weapons:");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(130.0f);
     constexpr std::array sort_options = {
@@ -2407,49 +3244,64 @@ void Render::collections_child()
     if (ImGui::Combo("##CollectionsSortDirection", &direction_index, direction_labels, IM_ARRAYSIZE(direction_labels)))
         collections_sort_ascending = direction_index == 0;
 
-    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "All open collections  Order: %s | Insta: %s | Diff: %s",
+    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "All open weapon collections  Order: %s | Insta: %s | Diff: %s",
                        coins_str(grand_total_buy_order).c_str(), coins_str(grand_total_instant_buy).c_str(),
                        signed_coins_str(grand_total_diff).c_str());
     ImGui::Separator();
 
-    for (const auto &entry : priced)
-        render_locked_collection(entry);
+    ImGui::BeginChild("CollectionsContent");
 
-    ImGui::Spacing();
-    ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "Locked - No Price Data (%zu)", no_price.size());
-    ImGui::Separator();
-
-    for (const auto &entry : no_price)
-        render_locked_collection(entry);
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::SetNextItemOpen(false, ImGuiCond_Once);
-    if (ImGui::CollapsingHeader((std::string("Unlocked (") + std::to_string(done.size()) + ")").c_str()))
+    if (render_section_header("Weapons (" + std::to_string(not_done.size()) + " open)###Weapons", WEAPONS_SECTION_COLOR, ImGuiTreeNodeFlags_DefaultOpen))
     {
-        for (const auto *collection : done)
-            ImGui::BulletText("%s", collection->first.c_str());
-    }
+        ImGui::Indent();
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::SetNextItemOpen(false, ImGuiCond_Once);
-    if (ImGui::CollapsingHeader((std::string("Skipped (") + std::to_string(skipped.size()) + ")").c_str()))
-    {
-        for (const auto *collection : skipped)
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "Locked (%zu)", priced.size());
+        ImGui::Separator();
+
+        for (const auto &entry : priced)
+            render_locked_collection(entry);
+
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "Locked - No Price Data (%zu)", no_price.size());
+        ImGui::Separator();
+
+        for (const auto &entry : no_price)
+            render_locked_collection(entry);
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader((std::string("Unlocked (") + std::to_string(done.size()) + ")").c_str()))
         {
-            ImGui::BulletText("%s", collection->first.c_str());
-            ImGui::SameLine();
-            if (ImGui::SmallButton(("Restore##" + collection->first).c_str()))
+            for (const auto *collection : done)
+                ImGui::BulletText("%s", collection->first.c_str());
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader((std::string("Skipped (") + std::to_string(skipped.size()) + ")").c_str()))
+        {
+            for (const auto *collection : skipped)
             {
-                Settings::SkippedCollections.erase(collection->first);
-                Settings::Save(Globals::SettingsPath);
+                ImGui::BulletText("%s", collection->first.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton(("Restore##" + collection->first).c_str()))
+                {
+                    Settings::SkippedCollections.erase(collection->first);
+                    Settings::Save(Globals::SettingsPath);
+                }
             }
         }
+
+        ImGui::Unindent();
     }
+
+    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+    render_minis();
 
     if (copied_name_popup_requested)
     {
@@ -2464,6 +3316,8 @@ void Render::collections_child()
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+
+    ImGui::EndChild();
 }
 
 void Render::delivery_child()
@@ -2658,32 +3512,12 @@ void Render::watchlist_child()
     }
 
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
 
     if (Settings::CustomItems.empty())
     {
         ImGui::TextUnformatted("No custom item IDs added yet. GW2 TP prices (buy/sell/flip) will show here.");
         return;
     }
-
-    if (data.loaded)
-    {
-        if (ImGui::Button("Refresh Prices##Watchlist"))
-        {
-            data.loaded = false;
-            data.requested = false;
-            data.api_data.clear();
-            data.futures.clear();
-            data.requesting();
-        }
-    }
-    else
-    {
-        ImGui::TextUnformatted("Loading...");
-    }
-
-    ImGui::Spacing();
 
     const auto window_width = ImGui::GetWindowContentRegionWidth();
     const auto large_window = window_width > 450.0F;
@@ -2796,8 +3630,11 @@ void Render::update_watchlist_price_alerts()
                 return;
 
             const auto crossed = threshold > 0 && (is_buy_alert ? *current_price >= threshold : *current_price <= threshold);
+            /* only once, until the threshold is changed */
             if (crossed && !was_crossed)
             {
+                was_crossed = true;
+                settings_changed = true;
                 pending_watchlist_price_alert_notifications.push_back(PriceAlertNotification{
                     .item_id = alert.item_id,
                     .item_name = item_name,
@@ -2806,12 +3643,6 @@ void Render::update_watchlist_price_alerts()
                     .is_buy_alert = is_buy_alert,
                     .created_at = now,
                 });
-            }
-
-            if (was_crossed != crossed)
-            {
-                was_crossed = crossed;
-                settings_changed = true;
             }
         };
 
@@ -2829,6 +3660,7 @@ void Render::update_outdated_order_notifications()
         return;
 
     static constexpr auto POLL_INTERVAL = std::chrono::seconds(60);
+    static constexpr std::size_t MAX_REMEMBERED_ORDERS = 1000;
 
     const auto now = std::chrono::steady_clock::now();
 
@@ -2843,60 +3675,60 @@ void Render::update_outdated_order_notifications()
 
     data.store_my_orders();
 
-    if (!data.my_orders_loaded)
+    /* a failed poll says nothing about the orders */
+    if (!data.my_orders_loaded || !data.my_orders_error.empty())
         return;
-
-    std::set<int> current_ids;
-    for (const auto &order : data.my_orders_buys)
-        current_ids.insert(order.item_id);
-    for (const auto &order : data.my_orders_sells)
-        current_ids.insert(order.item_id);
 
     auto settings_changed = false;
-    for (auto it = Settings::NotifiedOutdatedOrderIds.begin(); it != Settings::NotifiedOutdatedOrderIds.end();)
+    const auto add_new_notifications = [&](const std::vector<MyOrderEntry> &outdated, const std::vector<MyOrderEntry> &leading, const bool is_buy)
     {
-        if (current_ids.find(*it) == current_ids.end())
+        for (const auto &order : outdated)
         {
-            it = Settings::NotifiedOutdatedOrderIds.erase(it);
-            settings_changed = true;
-        }
-        else
-            ++it;
-    }
+            if (Settings::NotifiedOutdatedOrderIds.contains(order.order_id))
+                continue;
 
-    if (!outdated_order_baseline_initialized)
-    {
-        /* don't spam notifications for orders that were already outdated when the addon started */
-        Settings::NotifiedOutdatedOrderIds = current_ids;
-        outdated_order_baseline_initialized = true;
-        Settings::Save(Globals::SettingsPath);
-        return;
-    }
+            /* one popup per item, no matter how many orders it has or how often they get outdated */
+            const auto announced = [&](const MyOrderEntry &other)
+            { return other.item_id == order.item_id && Settings::NotifiedOutdatedOrderIds.contains(other.order_id); };
+            const auto item_announced = std::ranges::any_of(outdated, announced) || std::ranges::any_of(leading, announced);
 
-    const auto add_new_notifications = [&](const std::vector<MyOrderEntry> &orders)
-    {
-        for (const auto &order : orders)
-        {
             /* persisted so a restart won't re-trigger a popup already shown for this order */
-            if (Settings::NotifiedOutdatedOrderIds.insert(order.item_id).second)
-            {
-                pending_outdated_order_notifications.push_back(OutdatedOrderNotification{
-                    .item_id = order.item_id,
-                    .item_name = order.item_name,
-                    .my_price = order.my_price,
-                    .curr_price = order.curr_price,
-                    .created_at = now,
-                });
-                settings_changed = true;
-            }
+            Settings::NotifiedOutdatedOrderIds.insert(order.order_id);
+            settings_changed = true;
+
+            /* don't spam notifications for orders that were already outdated when the addon started */
+            if (item_announced || !outdated_order_baseline_initialized)
+                continue;
+
+            pending_outdated_order_notifications.push_back(OutdatedOrderNotification{
+                .item_id = order.item_id,
+                .item_name = order.item_name,
+                .my_price = order.my_price,
+                .curr_price = order.curr_price,
+                .is_buy = is_buy,
+                .created_at = now,
+            });
         }
     };
 
-    add_new_notifications(data.my_orders_buys);
-    add_new_notifications(data.my_orders_sells);
+    add_new_notifications(data.my_orders_buys, data.my_orders_buys_current, true);
+    add_new_notifications(data.my_orders_sells, data.my_orders_sells_current, false);
+    outdated_order_baseline_initialized = true;
 
-    if (settings_changed)
-        Settings::Save(Globals::SettingsPath);
+    if (!settings_changed)
+        return;
+
+    /* an order can be missing in a single response, so only forget the gone ones when the list gets long */
+    if (Settings::NotifiedOutdatedOrderIds.size() > MAX_REMEMBERED_ORDERS)
+    {
+        std::set<long long> current_ids;
+        for (const auto *orders : {&data.my_orders_buys, &data.my_orders_sells, &data.my_orders_buys_current, &data.my_orders_sells_current})
+            for (const auto &order : *orders)
+                current_ids.insert(order.order_id);
+        std::erase_if(Settings::NotifiedOutdatedOrderIds, [&](const long long order_id)
+                      { return !current_ids.contains(order_id); });
+    }
+    Settings::Save(Globals::SettingsPath);
 }
 
 Texture *Render::get_item_icon_texture(int item_id)
@@ -2974,7 +3806,68 @@ Texture *Render::get_item_icon_texture(int item_id)
     return Globals::APIDefs->GetTexture(state.identifier.c_str());
 }
 
-void Render::render_outdated_order_notifications()
+float Render::render_squad_note_notifications()
+{
+    static constexpr auto NOTIFICATION_SECONDS = 3.0f;
+    static constexpr auto NOTIFICATION_WIDTH = 260.0f;
+    static constexpr auto NOTIFICATION_MAX_HEIGHT = 320.0f;
+    static constexpr auto NOTIFICATION_SPACING = 8.0f;
+
+    const auto offset_y = 10.0f;
+    std::ranges::move(SquadNotes::TakeNotedJoins(), std::back_inserter(squad_note_notifications));
+    if (squad_note_notifications.empty())
+        return offset_y;
+
+    /* one at a time; combat only holds back the next one, so each is shown once and for its full time */
+    auto &notification = squad_note_notifications.front();
+    if (notification.shown_seconds == 0.0f && Settings::HideNotificationsInCombat && Globals::IsInCombat())
+        return offset_y;
+
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                       ImGuiWindowFlags_AlwaysAutoResize;
+
+    ImGui::SetNextWindowPos(ImVec2(10.0f, offset_y), ImGuiCond_Always);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(NOTIFICATION_WIDTH, 0.0f), ImVec2(NOTIFICATION_WIDTH, NOTIFICATION_MAX_HEIGHT));
+    ImGui::SetNextWindowBgAlpha(0.9f);
+
+    auto dismissed = false;
+    if (ImGui::Begin(("##SquadNoteJoin" + notification.account_name).c_str(), nullptr, flags))
+    {
+        if (ImGui::IsWindowAppearing())
+            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(0.5f, 0.8f, 1.0f, 1.0f), "%s joined", notification.account_name.c_str());
+        if (!notification.character_name.empty())
+            ImGui::TextDisabled("%s", notification.character_name.c_str());
+        ImGui::TextDisabled("You have seen them %dx", notification.times_seen);
+        ImGui::Separator();
+        if (!notification.note.empty())
+        {
+            ImGui::TextColored(ImVec4(0.5f, 0.8f, 1.0f, 1.0f), "Your note");
+            ImGui::TextUnformatted(notification.note.c_str());
+        }
+        render_friend_notes(notification.friend_notes);
+        ImGui::TextDisabled("(click to dismiss)");
+        ImGui::PopTextWrapPos();
+
+        if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            dismissed = true;
+    }
+    const auto window_height = ImGui::GetWindowSize().y;
+    ImGui::End();
+
+    /* counts drawn time only, because nothing is drawn in loading screens or while the map is open */
+    notification.shown_seconds += (std::min)(ImGui::GetIO().DeltaTime, 0.1f);
+    if (dismissed || notification.shown_seconds >= NOTIFICATION_SECONDS)
+        squad_note_notifications.erase(squad_note_notifications.begin());
+
+    return offset_y + window_height + NOTIFICATION_SPACING;
+}
+
+void Render::render_outdated_order_notifications(float offset_y)
 {
     if (!Settings::ShowOutdatedOrders)
         return;
@@ -2992,7 +3885,10 @@ void Render::render_outdated_order_notifications()
         pending_outdated_order_notifications.clear();
     }
 
-    if (outdated_order_notifications.empty() || in_combat)
+    /* visible ones count as shown, so they don't come back after the fight */
+    if (in_combat)
+        outdated_order_notifications.clear();
+    if (outdated_order_notifications.empty())
         return;
 
     static constexpr auto NOTIFICATION_DURATION = std::chrono::seconds(10);
@@ -3000,7 +3896,6 @@ void Render::render_outdated_order_notifications()
     static constexpr auto NOTIFICATION_SPACING = 8.0f;
 
     const auto now = std::chrono::steady_clock::now();
-    auto offset_y = 10.0f;
 
     constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -3018,7 +3913,7 @@ void Render::render_outdated_order_notifications()
 
         const auto my_price = copper_to_price(it->my_price);
         const auto curr_price = copper_to_price(it->curr_price);
-        const auto window_id = "##OutdatedOrder" + std::to_string(it->item_id);
+        const auto window_id = "##OutdatedOrder" + std::to_string(it->item_id) + (it->is_buy ? "Buy" : "Sell");
 
         ImGui::SetNextWindowPos(ImVec2(10.0f, offset_y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(NOTIFICATION_WIDTH, 0.0f), ImGuiCond_Always);
@@ -3028,7 +3923,7 @@ void Render::render_outdated_order_notifications()
 
         if (ImGui::Begin(window_id.c_str(), nullptr, flags))
         {
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Outdated Order");
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Outdated %s Order", it->is_buy ? "Buy" : "Sell");
             ImGui::Separator();
 
             const auto *icon_texture = get_item_icon_texture(it->item_id);
@@ -3053,8 +3948,6 @@ void Render::render_outdated_order_notifications()
 
         if (dismissed)
         {
-            Settings::NotifiedOutdatedOrderIds.insert(it->item_id);
-            Settings::Save(Globals::SettingsPath);
             it = outdated_order_notifications.erase(it);
             continue;
         }
@@ -3079,7 +3972,10 @@ void Render::render_watchlist_price_alert_notifications()
         pending_watchlist_price_alert_notifications.clear();
     }
 
-    if (watchlist_price_alert_notifications.empty() || in_combat)
+    /* visible ones count as shown, so they don't come back after the fight */
+    if (in_combat)
+        watchlist_price_alert_notifications.clear();
+    if (watchlist_price_alert_notifications.empty())
         return;
 
     static constexpr auto NOTIFICATION_DURATION = std::chrono::seconds(10);
@@ -3306,14 +4202,22 @@ void Render::render()
 {
     update_outdated_order_notifications();
     update_watchlist_price_alerts();
-    render_outdated_order_notifications();
+    render_outdated_order_notifications(render_squad_note_notifications());
     render_watchlist_price_alert_notifications();
+    apply_picked_squad_notes_path();
+    update_squad_notes_sync();
+    update_skill_casts();
 
     if (!show_window)
         return;
 
     if (ImGui::Begin("GW2 HelperBox++", &show_window))
     {
+        /* ImGui would keep the mouse wheel on the list it started in for 2 seconds, even when another one is under the mouse by now */
+        auto &wheeling_window = ImGui::GetCurrentContext()->WheelingWindow;
+        if (wheeling_window != nullptr && wheeling_window->RootWindow == ImGui::GetCurrentWindow())
+            wheeling_window = nullptr;
+
         if (ImGui::BeginTabBar("GW2HBTabs"))
         {
             if (ImGui::BeginTabItem("Prices"))
@@ -3323,21 +4227,13 @@ void Render::render()
                 ImGui::EndTabItem();
             }
 
-            if (ImGui::BeginTabItem("Delivery Box"))
-            {
-                delivery_child();
-                ImGui::EndTabItem();
-            }
-
             if (ImGui::BeginTabItem("Orders"))
             {
+                delivery_child();
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
                 my_orders_child();
-                ImGui::EndTabItem();
-            }
-
-            if (ImGui::BeginTabItem("Watchlist"))
-            {
-                watchlist_child();
                 ImGui::EndTabItem();
             }
 
